@@ -49,6 +49,7 @@
 #include "vanta_badges.h"
 #include "vanta_home.h"
 #include "vanta_library.h"
+#include "vanta_look.h"
 #include "vanta_media.h"
 #include "vanta_parent.h"
 
@@ -570,6 +571,11 @@ static int library_select_down; /* SELECT pressed in the Library */
 static int media_shoulder_down; /* -1 L1, 1 R1: held in the Media Hub */
 static void media_free_thumbs(void);
 static void kid_free_art(void);
+static void vanta_look_set(int look);
+static void badges_free(void);
+static void library_free_art(void);
+static void media_free_art(void);
+static int vanta_look_sel; /* vanta_look= in settings.txt; 0 is midnight */
 static void kid_open(void);
 static void settings_change_language(int delta);
 static bool vanta_confirm_off = false; /* "Switch off?" is on screen */
@@ -1854,6 +1860,8 @@ static void settings_load_file(void) {
             settings_anim = (strcmp(val, "off") == 0) ? 0 : 1;
         } else if (strcmp(line, "menu_sounds") == 0) {
             settings_menu_sounds = (strcmp(val, "on") == 0) ? 1 : 0;
+        } else if (strcmp(line, "vanta_look") == 0) {
+            vanta_look_set(vanta_look_index(val));
         } else if (strcmp(line, "style") == 0) {
             for (int i = 0; i < STYLE_COUNT; i++)
                 if (strcasecmp(val, style_keys[i]) == 0) {
@@ -2095,6 +2103,7 @@ static void settings_save_file(void) {
     fprintf(f, "custom_aspect_ratios=%s\n", onoff_names[settings_custom_aspect_ratios]);
     fprintf(f, "animations=%s\n", onoff_names[settings_anim]);
     fprintf(f, "menu_sounds=%s\n", onoff_names[settings_menu_sounds]);
+    fprintf(f, "vanta_look=%s\n", vanta_look_key(vanta_look_sel));
     fprintf(f, "ui_theme=%s\n", settings_render_scheme_idx > 0 &&
             settings_render_scheme_idx < render_scheme_count
                 ? render_scheme_files[settings_render_scheme_idx] : style_keys[settings_style]);
@@ -3355,10 +3364,153 @@ static void enter_activity_view(void) {
 #define BADGES_W 640
 #define BADGES_H 480
 #define BADGES_565(r, g, b) ((uint16_t)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
-#define BADGES_TEXT   BADGES_565(0xf0, 0xf3, 0xf7)
-#define BADGES_MUTED  BADGES_565(0xb2, 0xba, 0xc6)
-#define BADGES_ACCENT BADGES_565(0x96, 0xd2, 0xff)
-#define BADGES_TRACK  BADGES_565(0x3a, 0x44, 0x58)
+#define VANTA_ART        SDCARD_BASE "/frogui/res/vanta"
+#define VL_ART_DIR       "library/"
+#define VM_ART_DIR       "media/"
+#define KID_ART          "settings/"
+
+/* ---- VANTA looks --------------------------------------------------------
+ * A look is a folder of pictures, res/vanta/themes/<key>/, and the colours in
+ * its look.json. A look with a picture missing falls back to midnight, then to
+ * the fixed folders of a card without themes. Resolved on first use. */
+static struct {
+    int ready;
+    int art; /* the look whose pictures are used; -1: the fixed folders */
+    VantaLook colours;
+} look_now;
+static bool vanta_look_notice; /* the chosen look's pictures are missing */
+
+typedef struct { const char *name; int w, h; } ArtFile;
+
+/* Every picture each screen needs, at its exact size. */
+static const ArtFile home_files[] = {
+    {"home_card0.png", 640, 480}, {"home_card1.png", 640, 480},
+    {"home_card2.png", 640, 480}, {"home_card3.png", 640, 480},
+    {"home_recent.png", 640, 480}, {"home_power.png", 640, 480},
+    {"all0.png", 68, 72}, {"all1.png", 68, 72}, {"all2.png", 68, 72},
+    {"all3.png", 68, 72}, {"tile_focus.png", 72, 72},
+    {"recent_empty.png", 300, 68}
+};
+static const ArtFile library_files[] = {
+    {"bg_tab0.png", 640, 480}, {"bg_tab1.png", 640, 480},
+    {"bg_tab2.png", 640, 480}, {"bg_tab3.png", 640, 480},
+    {"row0.png", 142, 38}, {"row1.png", 142, 38}, {"row2.png", 142, 38},
+    {"row3.png", 142, 38}, {"row4.png", 142, 38}, {"row5.png", 142, 38},
+    {"row6.png", 142, 38}, {"row7.png", 142, 38}, {"row8.png", 142, 38},
+    {"focus80.png", 92, 92}, {"launch.png", 164, 46}, {"clock.png", 16, 16},
+    {"pad.png", 16, 16}, {"star_on.png", 16, 16}, {"star_muted.png", 16, 16}
+};
+static const ArtFile media_files[] = {
+    {"bg_tab0.png", 640, 480}, {"bg_tab1.png", 640, 480},
+    {"bg_tab2.png", 640, 480}, {"bg_tab3.png", 640, 480},
+    {"empty_tab0.png", 640, 480}, {"empty_tab1.png", 640, 480},
+    {"empty_tab2.png", 640, 480}, {"empty_tab3.png", 640, 480},
+    {"row0.png", 298, 62}, {"row1.png", 298, 62}, {"row2.png", 298, 62},
+    {"row3.png", 298, 62}, {"row4.png", 298, 62},
+    {"thumb_music.png", 72, 40}, {"thumb_video.png", 72, 40},
+    {"thumb_book.png", 72, 40}, {"preview_music.png", 278, 168},
+    {"preview_video.png", 278, 168}, {"preview_book.png", 278, 168},
+    {"btn_play.png", 148, 46}, {"btn_view.png", 148, 46},
+    {"btn_open.png", 148, 46}
+};
+static const ArtFile settings_files[] = {
+    {"bg.png", 640, 480}, {"code_bg.png", 640, 480},
+    {"parent_panel.png", 422, 260},
+    {"cat0_dim.png", 178, 46}, {"cat0_focus.png", 178, 46},
+    {"cat1_dim.png", 178, 46}, {"cat1_focus.png", 178, 46},
+    {"cat2_dim.png", 178, 46}, {"cat2_focus.png", 178, 46},
+    {"cat3_dim.png", 178, 46}, {"cat3_focus.png", 178, 46},
+    {"cat4_dim.png", 178, 46}, {"cat4_focus.png", 178, 46},
+    {"icon_display_off.png", 20, 20}, {"icon_display_on.png", 20, 20},
+    {"icon_palette_off.png", 20, 20}, {"icon_palette_on.png", 20, 20},
+    {"icon_globe_off.png", 20, 20}, {"icon_globe_on.png", 20, 20},
+    {"icon_info_off.png", 20, 20}, {"icon_info_on.png", 20, 20},
+    {"icon_lock.png", 20, 20}, {"row0.png", 412, 52}, {"row1.png", 412, 52},
+    {"row2.png", 412, 52}, {"row3.png", 412, 52},
+    {"toggle_off.png", 56, 28}, {"toggle_on.png", 56, 28}, {"chev.png", 16, 16}
+};
+#define ART_COUNT(a) (sizeof(a) / sizeof(a)[0])
+
+/* Reads the headers only. */
+static int art_complete(const char *dir, const ArtFile *files, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        char path[256];
+        int w, h, channels;
+        snprintf(path, sizeof path, "%s/%s", dir, files[i].name);
+        if (!stbi_info(path, &w, &h, &channels) || w != files[i].w || h != files[i].h)
+            return 0;
+    }
+    return 1;
+}
+
+static int look_complete(int look) {
+    static const struct { const char *sub; const ArtFile *files; size_t count; } sets[] = {
+        {"home", home_files, ART_COUNT(home_files)},
+        {"library", library_files, ART_COUNT(library_files)},
+        {"media", media_files, ART_COUNT(media_files)},
+        {"settings", settings_files, ART_COUNT(settings_files)}
+    };
+    for (size_t i = 0; i < ART_COUNT(sets); i++) {
+        char dir[192];
+        snprintf(dir, sizeof dir, VANTA_ART "/themes/%s/%s", vanta_look_key(look),
+                 sets[i].sub);
+        if (!art_complete(dir, sets[i].files, sets[i].count)) return 0;
+    }
+    return 1;
+}
+
+static void look_resolve(void) {
+    if (look_now.ready) return;
+    look_now.ready = 1;
+    look_now.art = look_complete(vanta_look_sel) ? vanta_look_sel : -1;
+    if (look_now.art < 0 && vanta_look_sel) {
+        vanta_look_notice = true;
+        if (look_complete(0)) look_now.art = 0;
+    }
+    vanta_look_defaults(&look_now.colours);
+    if (look_now.art >= 0) {
+        char path[192];
+        snprintf(path, sizeof path, VANTA_ART "/themes/%s/look.json",
+                 vanta_look_key(look_now.art));
+        vanta_look_load(path, &look_now.colours);
+    }
+}
+
+/* name: "home_power.png", "library/pad.png", ... */
+static void vanta_art_path(char *out, size_t size, const char *name) {
+    look_resolve();
+    if (look_now.art < 0)
+        snprintf(out, size, VANTA_ART "/%s", name);
+    else
+        snprintf(out, size, VANTA_ART "/themes/%s/%s%s", vanta_look_key(look_now.art),
+                 strchr(name, '/') ? "" : "home/", name);
+}
+
+/* The look's badge picture if it has one, else the card's. */
+static void badges_art_path(char *out, size_t size, const char *name) {
+    look_resolve();
+    if (look_now.art >= 0) {
+        snprintf(out, size, VANTA_ART "/themes/%s/badges/%s",
+                 vanta_look_key(look_now.art), name);
+        if (access(out, R_OK) == 0) return;
+    }
+    snprintf(out, size, BADGES_ART "/%s", name);
+}
+
+static const VantaLook *look_colours(void) {
+    look_resolve();
+    return &look_now.colours;
+}
+
+static uint16_t look_565(uint32_t c) {
+    return BADGES_565((c >> 16) & 255, (c >> 8) & 255, c & 255);
+}
+
+#define VANTA_C(field) look_565(look_colours()->field)
+#define BADGES_TEXT   VANTA_C(text)
+#define BADGES_MUTED  VANTA_C(muted)
+#define BADGES_ACCENT VANTA_C(accent)
+#define BADGES_TRACK  VANTA_C(track)
 
 typedef struct {
     int w, h;
@@ -3438,7 +3590,7 @@ static int badge_img_cut(BadgeImg *img, const unsigned char *rgba, int sw, int s
 static int badge_img_load(BadgeImg *img, const char *name, int w, int h, int alpha) {
     char path[256];
     int sw = 0, sh = 0, channels;
-    snprintf(path, sizeof path, BADGES_ART "/%s", name);
+    badges_art_path(path, sizeof path, name);
     unsigned char *rgba = stbi_load(path, &sw, &sh, &channels, 4);
     int ok = badge_img_cut(img, rgba, sw, sh, 0, 0, w, h, alpha);
     if (rgba) stbi_image_free(rgba);
@@ -3451,7 +3603,9 @@ static int badge_icon_load(BadgeImg *img, int badge, int size) {
     char path[256];
     int sw = 0, sh = 0, channels;
     int level = badges_data.level[badge];
-    snprintf(path, sizeof path, BADGES_ART "/icons%d_%d.png", size, badge);
+    char name[24];
+    snprintf(name, sizeof name, "icons%d_%d.png", size, badge);
+    badges_art_path(path, sizeof path, name);
     unsigned char *rgba = stbi_load(path, &sw, &sh, &channels, 4);
     int ok = badge_img_cut(img, rgba, sw, sh, (level ? level - 1 : 0) * size,
                            level ? 0 : size, size, size, 1);
@@ -3651,7 +3805,6 @@ static void render_badges(uint16_t *fb) {
 /* ---- VANTA Home ---------------------------------------------------------
  * A fourth home layout. The screens are pre-rendered pictures; only the
  * battery, the recent games and their labels are drawn live. No clock. */
-#define VANTA_ART        SDCARD_BASE "/frogui/res/vanta"
 #define VANTA_FOCUS_FILE "/tmp/vanta_focus" /* RAM: lasts until power-off */
 #define VANTA_TILE 60
 #define VANTA_SCREENS 6                    /* 4 cards, recent row, power button */
@@ -3669,25 +3822,11 @@ static struct {
 static int vanta_present = -1;          /* -1: not checked for this theme */
 static bool vanta_missing_notice;
 
-/* Every picture the Home needs, at its exact size (reads the headers only). */
 static int vanta_check_art(void) {
-    static const struct { const char *name; int w, h; } files[] = {
-        {"home_card0.png", 640, 480}, {"home_card1.png", 640, 480},
-        {"home_card2.png", 640, 480}, {"home_card3.png", 640, 480},
-        {"home_recent.png", 640, 480}, {"home_power.png", 640, 480},
-        {"all0.png", 68, 72},
-        {"all1.png", 68, 72}, {"all2.png", 68, 72}, {"all3.png", 68, 72},
-        {"tile_focus.png", 72, 72}, {"recent_empty.png", 300, 68}
-    };
     if (SCREEN_WIDTH != BADGES_W || SCREEN_HEIGHT != BADGES_H) return 0;
-    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
-        char path[256];
-        int w, h, channels;
-        snprintf(path, sizeof path, VANTA_ART "/%s", files[i].name);
-        if (!stbi_info(path, &w, &h, &channels) || w != files[i].w || h != files[i].h)
-            return 0;
-    }
-    return 1;
+    char dir[192];
+    vanta_art_path(dir, sizeof dir, "");
+    return art_complete(dir, home_files, ART_COUNT(home_files));
 }
 
 static void vanta_home_free(void) {
@@ -3708,6 +3847,8 @@ static void vanta_activate(void) {
         media_free_thumbs();
         vanta_present = -1;
         vanta_missing_notice = false;
+        look_now.ready = 0;
+        vanta_look_notice = false;
         return;
     }
     if (vanta_present < 0) {
@@ -3756,7 +3897,7 @@ static int vanta_img(BadgeImg *img, const char *name, int w, int h, int alpha) {
     int sw = 0, sh = 0, channels;
     if (img->px) return 1;
     if (img->failed) return 0;
-    snprintf(path, sizeof path, VANTA_ART "/%s", name);
+    vanta_art_path(path, sizeof path, name);
     unsigned char *rgba = stbi_load(path, &sw, &sh, &channels, 4);
     int ok = sw == w && sh == h &&
              badge_img_cut(img, rgba, sw, sh, 0, 0, w, h, alpha);
@@ -3875,9 +4016,8 @@ static void vanta_battery(uint16_t *fb) {
     if (pct < 0) return;
     if (pct > 100) pct = 100;
     int charging = frogui_battery_charging();
-    uint16_t color = !charging && pct <= 15 ? BADGES_565(0xff, 0x6b, 0x6b)
-                                            : BADGES_TEXT;
-    uint16_t fill = charging ? BADGES_565(0x3d, 0xdc, 0x84) : color;
+    uint16_t color = !charging && pct <= 15 ? VANTA_C(danger) : BADGES_TEXT;
+    uint16_t fill = charging ? VANTA_C(charge) : color;
     int x = charging ? 552 : 562, y = 26; /* room for the "+" */
     render_fill_rect(fb, x + 1, y, 22, 2, color);
     render_fill_rect(fb, x + 1, y + 11, 22, 2, color);
@@ -3894,10 +4034,22 @@ static void render_vanta_home_parts(uint16_t *fb);
 
 /* "Switch off?", over the Home. */
 static void vanta_confirm_draw(uint16_t *fb) {
-    render_rounded_rect(fb, 190, 186, 260, 108, 14, BADGES_565(0x8a, 0x96, 0xaa));
-    render_rounded_rect(fb, 191, 187, 258, 106, 13, BADGES_565(0x12, 0x1b, 0x2c));
+    render_rounded_rect(fb, 190, 186, 260, 108, 14, VANTA_C(border));
+    render_rounded_rect(fb, 191, 187, 258, 106, 13, VANTA_C(panel));
     badges_text(fb, "Switch off?", 320, 222, 18, 230, 1, BADGES_TEXT);
     badges_text(fb, "A  Yes    B  No", 320, 260, 13, 230, 1, BADGES_MUTED);
+}
+
+/* FrogUI's toast in the look's colours, over the VANTA screens. */
+static void vanta_toast(uint16_t *fb, const char *text) {
+    font_set_pixel_size(15);
+    int w = font_measure_text(text) + 32;
+    font_set_pixel_size(0);
+    if (w > 600) w = 600;
+    int x = (SCREEN_WIDTH - w) / 2;
+    render_rounded_rect(fb, x, 372, w, 38, 12, VANTA_C(border));
+    render_rounded_rect(fb, x + 1, 373, w - 2, 36, 11, VANTA_C(panel));
+    badges_text(fb, text, 320, 391, 15, w - 20, 1, BADGES_TEXT);
 }
 
 static void render_vanta_home(uint16_t *fb) {
@@ -4034,7 +4186,6 @@ static void handle_vanta_home(void) {
  * Opened from the Home. The console list and the games of one console come
  * from FrogUI's own folder scan (they sit in entries[]); Favourites, Recently
  * Played and Search show their own lists. Launching is the browser's. */
-#define VL_ART_DIR       "library/"
 #define VL_PLACE_FILE    "/tmp/vanta_library" /* only while a game runs */
 #define VL_CONSOLES      96
 #define VL_SHOWN         (VL_COLS * VL_GRID_ROWS)
@@ -4101,23 +4252,9 @@ static void library_free_art(void) {
 
 /* Checked at every opening; without the art the old list is used. */
 static int library_available(void) {
-    static const struct { const char *name; int w, h; } files[] = {
-        {"bg_tab0", 640, 480}, {"bg_tab1", 640, 480}, {"bg_tab2", 640, 480},
-        {"bg_tab3", 640, 480}, {"row0", 142, 38}, {"row1", 142, 38},
-        {"row2", 142, 38}, {"row3", 142, 38}, {"row4", 142, 38},
-        {"row5", 142, 38}, {"row6", 142, 38}, {"row7", 142, 38},
-        {"row8", 142, 38}, {"focus80", 92, 92}, {"launch", 164, 46},
-        {"clock", 16, 16}, {"pad", 16, 16}, {"star_on", 16, 16},
-        {"star_muted", 16, 16}
-    };
-    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
-        char path[256];
-        int w, h, channels;
-        snprintf(path, sizeof path, VANTA_ART "/" VL_ART_DIR "%s.png", files[i].name);
-        if (!stbi_info(path, &w, &h, &channels) || w != files[i].w || h != files[i].h)
-            return 0;
-    }
-    return 1;
+    char dir[192];
+    vanta_art_path(dir, sizeof dir, VL_ART_DIR);
+    return art_complete(dir, library_files, ART_COUNT(library_files));
 }
 
 /* ---- the lists ---- */
@@ -4672,7 +4809,7 @@ static void library_panel(uint16_t *fb, const LibItem *item,
     library_text(fb, item->title, 456, 234, 20, 156, 0, BADGES_TEXT);
     library_text(fb, item->is_dir ? "Folder" : console, 456, 255, 13, 156, 0, BADGES_MUTED);
     if (item->is_dir) return; /* a folder has no play record */
-    render_rounded_rect_alpha(fb, 456, 270, 156, 1, 0, 0xFFFF, 26);
+    render_rounded_rect_alpha(fb, 456, 270, 156, 1, 0, VANTA_C(line), 26);
 
     const VantaStat *stat = vanta_stat(lib_stats, item->path, 0);
     char play_time[24], times[16];
@@ -4687,7 +4824,7 @@ static void library_panel(uint16_t *fb, const LibItem *item,
 
     if (library_favourite(item->path) >= 0) {
         library_icon(fb, &lib.star_on, VL_ART_DIR "star_on.png", 455, 330);
-        badges_text(fb, "Favourite", 476, 338, 13, 136, 0, BADGES_565(0xfb, 0xbf, 0x24));
+        badges_text(fb, "Favourite", 476, 338, 13, 136, 0, VANTA_C(warning));
     } else {
         library_icon(fb, &lib.star_muted, VL_ART_DIR "star_muted.png", 455, 330);
         badges_text(fb, "Press Y to favourite", 476, 338, 13, 136, 0, BADGES_MUTED);
@@ -4740,7 +4877,7 @@ static void render_library(uint16_t *fb) {
         font_set_pixel_size(px);
         while (px > 12 && font_measure_text(label) > 90) font_set_pixel_size(--px);
         library_text(fb, label, 28, y + 16, px, 90, 0, on ? BADGES_TEXT : BADGES_MUTED);
-        render_rounded_rect_alpha(fb, 122, y + 8, 22, 16, 8, 0xFFFF, on ? 34 : 18);
+        render_rounded_rect_alpha(fb, 122, y + 8, 22, 16, 8, VANTA_C(line), on ? 34 : 18);
         snprintf(number, sizeof number, "%d", lib.tab == VL_ALL ? lib.counts[i] : count);
         badges_text(fb, number, 133, y + 16, 13, 22, 1, BADGES_TEXT);
     }
@@ -4781,7 +4918,6 @@ static void render_library(uint16_t *fb) {
  * Opened from the Home: Music, Video, Gallery and Books, each the files of its
  * folders on the card. A file opens in the program FrogUI already uses for it.
  * No tools are reachable from here. */
-#define VM_ART_DIR    "media/"
 #define VM_PLACE_FILE "/tmp/vanta_media" /* only while a program runs */
 #define VM_SETTLE_MS  150 /* pictures are decoded once the d-pad is still */
 #define VM_VIEW_W     278
@@ -4834,26 +4970,10 @@ static void media_free_thumbs(void) {
 
 /* Checked at every opening. */
 static int media_available(void) {
-    static const struct { const char *name; int w, h; } files[] = {
-        {"bg_tab0", 640, 480}, {"bg_tab1", 640, 480}, {"bg_tab2", 640, 480},
-        {"bg_tab3", 640, 480}, {"empty_tab0", 640, 480},
-        {"empty_tab1", 640, 480}, {"empty_tab2", 640, 480},
-        {"empty_tab3", 640, 480}, {"row0", 298, 62}, {"row1", 298, 62},
-        {"row2", 298, 62}, {"row3", 298, 62}, {"row4", 298, 62},
-        {"thumb_music", 72, 40}, {"thumb_video", 72, 40},
-        {"thumb_book", 72, 40}, {"preview_music", 278, 168},
-        {"preview_video", 278, 168}, {"preview_book", 278, 168},
-        {"btn_play", 148, 46}, {"btn_view", 148, 46}, {"btn_open", 148, 46}
-    };
     if (SCREEN_WIDTH != BADGES_W || SCREEN_HEIGHT != BADGES_H) return 0;
-    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
-        char path[256];
-        int w, h, channels;
-        snprintf(path, sizeof path, VANTA_ART "/" VM_ART_DIR "%s.png", files[i].name);
-        if (!stbi_info(path, &w, &h, &channels) || w != files[i].w || h != files[i].h)
-            return 0;
-    }
-    return 1;
+    char dir[192];
+    vanta_art_path(dir, sizeof dir, VM_ART_DIR);
+    return art_complete(dir, media_files, ART_COUNT(media_files));
 }
 
 /* Read the current tab (and sub-folder); the list goes back to the top. */
@@ -5059,13 +5179,13 @@ static void media_decode(int index) {
     int slot = index % VM_ROWS;
     vm_crop(sw, sh, VM_THUMB_W, VM_THUMB_H, &x, &y, &cw, &ch);
     vm_scale(src, want, sw, x, y, cw, ch, vm_thumb_put(media.thumbs, path),
-             VM_THUMB_W, VM_THUMB_W, VM_THUMB_H, 0x0d1220);
+             VM_THUMB_W, VM_THUMB_W, VM_THUMB_H, look_colours()->letterbox);
     for (int i = 0; i < VM_VIEW_W * VM_VIEW_H; i++)
-        p->view[slot][i] = BADGES_565(0x0d, 0x12, 0x20); /* the letterbox */
+        p->view[slot][i] = VANTA_C(letterbox);
     vm_fit(sw, sh, VM_VIEW_W, VM_VIEW_H, &cw, &ch);
     vm_scale(src, want, sw, 0, 0, sw, sh,
              p->view[slot] + (VM_VIEW_H - ch) / 2 * VM_VIEW_W + (VM_VIEW_W - cw) / 2,
-             VM_VIEW_W, cw, ch, 0x0d1220);
+             VM_VIEW_W, cw, ch, look_colours()->letterbox);
     snprintf(p->view_path[slot], VM_PATH, "%s", path);
     stbi_image_free(src);
 }
@@ -5130,8 +5250,7 @@ static void media_thumb(uint16_t *fb, int index, int x, int y) {
     if (thumb) {
         media_rounded(fb, thumb, x, y, VM_THUMB_W, VM_THUMB_H, 5);
     } else {
-        render_rounded_rect(fb, x, y, VM_THUMB_W, VM_THUMB_H, 5,
-                            BADGES_565(0x24, 0x2d, 0x40));
+        render_rounded_rect(fb, x, y, VM_THUMB_W, VM_THUMB_H, 5, VANTA_C(slot));
         if (item->is_dir || vm_has_failed(&media.failed, item->path))
             badges_text(fb, item->is_dir ? "..." : "?", x + 36, y + 20, 16, 40, 1,
                         BADGES_MUTED);
@@ -5159,8 +5278,7 @@ static void media_panel(uint16_t *fb) {
         media_rounded(fb, media.pictures->view[media.item % VM_ROWS], 334, 124,
                       VM_VIEW_W, VM_VIEW_H, 8);
     } else {
-        render_rounded_rect(fb, 334, 124, VM_VIEW_W, VM_VIEW_H, 8,
-                            BADGES_565(0x0d, 0x12, 0x20));
+        render_rounded_rect(fb, 334, 124, VM_VIEW_W, VM_VIEW_H, 8, VANTA_C(letterbox));
         int why = item->is_dir ? 0 : vm_has_failed(&media.failed, item->path);
         if (item->is_dir || why)
             badges_text(fb, item->is_dir ? "Folder" :
@@ -5223,7 +5341,7 @@ static void render_media(uint16_t *fb) {
         vanta_title(item->path, item->is_dir, title, sizeof title);
         vm_subtitle(media.tab, item->path, item->is_dir, sub, sizeof sub);
         library_text(fb, title, 110, y + 19, 16, 188, 0,
-                     on ? BADGES_TEXT : BADGES_565(0xd6, 0xdb, 0xe3));
+                     on ? BADGES_TEXT : VANTA_C(text2));
         library_text(fb, sub, 110, y + 39, 13, 188, 0, BADGES_MUTED);
     }
     media_panel(fb);
@@ -5232,7 +5350,6 @@ static void render_media(uint16_t *fb) {
 /* ---- VANTA Settings for kids, and the locked Parent Zone -----------------
  * Under the VANTA theme this takes the place of FrogUI's Settings. The full
  * Settings screen and the tool apps are behind a button-sequence code. */
-#define KID_ART       "settings/"
 #define KID_CODE_FILE SDCARD_BASE "/frogui/parent_code.txt"
 #define KID_CODE_COPY SDCARD_BASE "/cubegm/.vanta_pc"
 #define KID_LOCK_FILE "/tmp/vanta_lock" /* wrong tries, until power-off */
@@ -5286,6 +5403,30 @@ static void kid_free_art(void) {
     badge_img_free(&kid.on);
     badge_img_free(&kid.off);
     badge_img_free(&kid.chev);
+}
+
+/* Drop every decoded picture of the old look; each is read again when drawn. */
+static void vanta_look_set(int look) {
+    if (look == vanta_look_sel) return;
+    vanta_look_sel = look;
+    vanta_home_free();
+    library_free_art();
+    media_free_art();
+    media_free_thumbs();
+    kid_free_art();
+    badges_free();
+    look_now.ready = 0;
+    vanta_look_notice = false;
+}
+
+/* A look can be picked if its folder is there. Midnight always can: it has the
+ * card's fixed folders behind it. */
+static int look_installed(int look, void *context) {
+    (void)context;
+    if (!look) return 1;
+    char dir[192];
+    snprintf(dir, sizeof dir, VANTA_ART "/themes/%s", vanta_look_key(look));
+    return access(dir, F_OK) == 0;
 }
 
 static void kid_open(void) {
@@ -5562,7 +5703,7 @@ static void handle_kid_input(void) {
 
     /* rows: left and right change a slider or a value, else left goes back */
     int slider = kid.cat == KID_DISPLAY && kid.row < 2;
-    int value = kid.cat == KID_LANGUAGE;
+    int value = kid.cat == KID_LANGUAGE || kid.cat == KID_THEME;
     if (b || (left && !slider && !value)) {
         kid.in_rows = 0;
         kid_save();
@@ -5574,6 +5715,12 @@ static void handle_kid_input(void) {
         ui_menu_tick();
     } else if (slider && (left || right)) {
         kid_change(kid.row ? &settings_volume : &settings_brightness, right ? 1 : -1);
+    } else if (value && kid.cat == KID_THEME && (left || right)) {
+        int (*next)(int, int, VantaHas, void *) =
+            kid.row ? vanta_look_next_colour : vanta_look_next_theme;
+        vanta_look_set(next(vanta_look_sel, right ? 1 : -1, look_installed, NULL));
+        settings_save_file();
+        ui_menu_tick();
     } else if (value && (left || right)) {
         /* the menu restarts: leave word that the Library was open */
         if (kid.from == KID_FROM_LIBRARY) library_write_place();
@@ -5639,7 +5786,7 @@ static void render_code(uint16_t *fb) {
     const char *hint = e->mode == VP_ENTER ? "Press the 6-button secret code" :
         e->mode == VP_CREATE ? "Press 6 buttons. Any of D-pad, A, B, X, Y, L, R." :
         "Press the same 6 again to confirm.";
-    uint16_t danger = BADGES_565(0xf8, 0x71, 0x71);
+    uint16_t danger = VANTA_C(danger);
     if (e->mode == VP_DAMAGED) {
         badges_text(fb, "Parent Zone", 320, 200, 20, 360, 1, BADGES_TEXT);
         badges_text(fb, "Code file damaged - ask a parent", 320, 270, 15, 360, 1, danger);
@@ -5650,7 +5797,7 @@ static void render_code(uint16_t *fb) {
     badges_text(fb, hint, 320, 226, 13, 380, 1, BADGES_MUTED);
     for (int i = 0; i < VP_LENGTH; i++) {
         if (i < e->count) kid_disc(fb, 245 + 30 * i, 270, 8, red ? danger : BADGES_ACCENT);
-        else vanta_circle(fb, 245 + 30 * i, 270, 8, BADGES_565(0x70, 0x78, 0x88));
+        else vanta_circle(fb, 245 + 30 * i, 270, 8, VANTA_C(empty));
     }
     char wait[48];
     if (red) {
@@ -5674,14 +5821,14 @@ static void kid_row(uint16_t *fb, int r, const char *label) {
         snprintf(name, sizeof name, "row%d", r);
         kid_picture(fb, &kid.sel[r], name, 207, y - 3, 412, 52);
         if (!kid.sel[r].px) /* no art: a plain highlight */
-            render_rounded_rect_alpha(fb, 210, y, 406, 46, 10, 0xFFFF, 36);
+            render_rounded_rect_alpha(fb, 210, y, 406, 46, 10, VANTA_C(line), 36);
     }
     badges_text(fb, label, 224, y + 23, 16, 200, 0,
-                on ? BADGES_TEXT : BADGES_565(0xd6, 0xdb, 0xe3));
+                on ? BADGES_TEXT : VANTA_C(text2));
     /* a thin line under rows that have an unselected neighbour below */
     static const int rows[KID_CATEGORIES] = {4, 2, 1, 4, 0};
     if (r + 1 < rows[kid.cat] && !on && !(kid.in_rows && r + 1 == kid.row))
-        render_rounded_rect_alpha(fb, 222, y + 48, 382, 1, 0, 0xFFFF, 18);
+        render_rounded_rect_alpha(fb, 222, y + 48, 382, 1, 0, VANTA_C(line), 18);
 }
 
 static void kid_slider(uint16_t *fb, int r, int percent) {
@@ -5689,7 +5836,7 @@ static void kid_slider(uint16_t *fb, int r, int percent) {
     char text[8];
     render_rounded_rect(fb, 452, cy - 2, 90, 4, 2, BADGES_TRACK);
     if (fill > 0) render_rounded_rect(fb, 452, cy - 2, fill < 4 ? 4 : fill, 4, 2, BADGES_ACCENT);
-    kid_disc(fb, 452 + fill, cy, 8, 0xFFFF);
+    kid_disc(fb, 452 + fill, cy, 8, VANTA_C(line));
     snprintf(text, sizeof text, "%d%%", percent);
     badges_text(fb, text, 602, cy, 14, 40, 2, BADGES_TEXT);
 }
@@ -5733,7 +5880,7 @@ static void render_kid(uint16_t *fb) {
             snprintf(name, sizeof name, "cat%d_%s", i, kid.in_rows ? "dim" : "focus");
             kid_picture(fb, kid.in_rows ? &kid.cat_dim[i] : &kid.cat_focus[i], name,
                         13, y - 3, 178, 46);
-            if (!art && !kid.in_rows) render_rounded_rect_alpha(fb, 16, y, 172, 40, 8, 0xFFFF, 36);
+            if (!art && !kid.in_rows) render_rounded_rect_alpha(fb, 16, y, 172, 40, 8, VANTA_C(line), 36);
         }
         if (i == KID_PARENT)
             kid_picture(fb, &kid.icon_on[i], "icon_lock", 28, y + 10, 20, 20);
@@ -5759,9 +5906,9 @@ static void render_kid(uint16_t *fb) {
         break;
     case KID_THEME:
         kid_row(fb, 0, "Theme");
-        kid_value(fb, 0, "VANTA Glass", 0);
+        kid_value(fb, 0, vanta_theme_name(vanta_look_theme(vanta_look_sel)), 1);
         kid_row(fb, 1, "Colour");
-        kid_value(fb, 1, "Midnight", 0);
+        kid_value(fb, 1, vanta_look_name(vanta_look_sel), 1);
         break;
     case KID_LANGUAGE: {
         char key[32];
@@ -6037,8 +6184,10 @@ static void scan_apps_tab(void) {
             if (access("/mnt/sdcard/frogui/playtime.txt", R_OK) != 0) continue;
         } else if (!strcmp(app_defs[i].key, "badges")) {
             /* The screen is drawn for the 640x480 panel and needs its art. */
+            char art[192];
+            badges_art_path(art, sizeof art, "bg.png");
             if (SCREEN_WIDTH != BADGES_W || SCREEN_HEIGHT != BADGES_H ||
-                access(BADGES_ART "/bg.png", R_OK) != 0) continue;
+                access(art, R_OK) != 0) continue;
         } else if (app_defs[i].bin) {
             if (access(app_defs[i].bin, X_OK) != 0) continue;
         } else if (!app_folder_path(i, path, sizeof path)) continue;
@@ -9834,6 +9983,10 @@ void retro_run(void) {
         ui_toast_show("VANTA pictures missing - using standard home");
         vanta_missing_notice = false;
     }
+    if (vanta_look_notice && !ui_toast_frames) {
+        ui_toast_show("Theme pictures missing - using Glass");
+        vanta_look_notice = false;
+    }
     RenderThemeScreen theme_screen = (settings_menu_active || viewing_info) ? RENDER_SCREEN_SETTINGS :
         viewing_recents ? RENDER_SCREEN_RECENTS :
         (viewing_apps || apps_browsing || viewing_activity || viewing_badges) ? RENDER_SCREEN_APPS :
@@ -10343,7 +10496,12 @@ void retro_run(void) {
     }
 
     if (ui_toast_frames > 0 && !port_error_active) {
-        render_toast(framebuffer, ui_toast_text);
+        if (!core_picker_active && !settings_menu_active &&
+            (viewing_kid || viewing_library || viewing_media || viewing_badges ||
+             (switch_home_view() && switch_home_vanta())))
+            vanta_toast(framebuffer, ui_toast_text);
+        else
+            render_toast(framebuffer, ui_toast_text);
         ui_toast_frames--;
     }
 
