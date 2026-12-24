@@ -224,6 +224,13 @@ int main(void) {
     g = vanta_update(S, V, L, 0, &b);
     EQ(b.level[VB_CURATOR], 2);
 
+    /* times played for one game */
+    text(S, "0\t60\t/mnt/sdcard/roms/gb/a.gb\r\n0\t29\t/mnt/sdcard/roms/gb/a.gb\n"
+            "0\t60\t/mnt/sdcard/roms/gb/a.gbc\njunk\n0\t45\t/mnt/sdcard/roms/gb/a.gb");
+    EQ(vanta_count_sessions(S, "/mnt/sdcard/roms/gb/a.gb"), 2);
+    EQ(vanta_count_sessions(S, "/mnt/sdcard/roms/gb/b.gb"), 0);
+    EQ(vanta_count_sessions("/no/such/file", "/mnt/sdcard/roms/gb/a.gb"), 0);
+
     /* an existing saved file is replaced */
     {
         int first[VB_COUNT] = {1, 2, 3}, second[VB_COUNT] = {4, 5, 6, 7}, got[VB_COUNT];

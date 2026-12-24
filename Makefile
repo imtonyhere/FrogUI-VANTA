@@ -47,6 +47,7 @@ OBJS := $(APP_OUTDIR)/frogui_libretro.lo \
         $(APP_OUTDIR)/i18n.lo \
         $(APP_OUTDIR)/vanta_badges.lo \
         $(APP_OUTDIR)/vanta_home.lo \
+        $(APP_OUTDIR)/vanta_library.lo \
         $(SB_OBJ) \
         $(HB_OBJ)
 
