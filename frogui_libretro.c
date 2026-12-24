@@ -589,7 +589,8 @@ static struct {
 } vboot;
 static void kid_open(void);
 static void settings_change_language(int delta);
-static bool vanta_confirm_off = false; /* "Switch off?" is on screen */
+static bool vanta_confirm_off = false; /* the Power menu is on screen */
+static int vanta_power_row;            /* its focus: 0 Restart, 1 Switch off */
 static void request_builtin_launch(const char *bin_path);
 static void core_picker_open(const char *dir, const char *name, int is_dir);
 static void library_enter(void);
@@ -4114,12 +4115,22 @@ static void vanta_battery(uint16_t *fb) {
 
 static void render_vanta_home_parts(uint16_t *fb);
 
-/* "Switch off?", over the Home. */
+/* The Power menu, over the Home. */
 static void vanta_confirm_draw(uint16_t *fb) {
-    render_rounded_rect(fb, 190, 186, 260, 108, 14, VANTA_C(border));
-    render_rounded_rect(fb, 191, 187, 258, 106, 13, VANTA_C(panel));
-    badges_text(fb, "Switch off?", 320, 222, 18, 230, 1, BADGES_TEXT);
-    badges_text(fb, "A  Yes    B  No", 320, 260, 13, 230, 1, BADGES_MUTED);
+    static const char *const rows[2] = {"Restart", "Switch off"};
+    render_rounded_rect(fb, 190, 144, 260, 192, 14, VANTA_C(border));
+    render_rounded_rect(fb, 191, 145, 258, 190, 13, VANTA_C(panel));
+    badges_text(fb, "Power", 320, 172, 18, 230, 1, BADGES_TEXT);
+    for (int i = 0; i < 2; i++) {
+        int y = 196 + 48 * i, on = i == vanta_power_row;
+        if (on) { /* outline and tint: readable on light and dark looks */
+            render_rounded_rect(fb, 206, y, 228, 40, 10, BADGES_ACCENT);
+            render_rounded_rect(fb, 208, y + 2, 224, 36, 8, VANTA_C(panel));
+            render_rounded_rect_alpha(fb, 208, y + 2, 224, 36, 8, BADGES_ACCENT, 56);
+        }
+        badges_text(fb, rows[i], 320, y + 20, 16, 200, 1, on ? BADGES_TEXT : BADGES_MUTED);
+    }
+    badges_text(fb, "A  Select    B  Cancel", 320, 312, 13, 230, 1, BADGES_MUTED);
 }
 
 /* FrogUI's toast in the look's colours, over the VANTA screens. */
@@ -4185,12 +4196,19 @@ static void render_vanta_home_parts(uint16_t *fb) {
 }
 
 static void handle_vanta_home(void) {
-    if (vanta_confirm_off) { /* only A and B while the question is up */
-        if (input_was_pressed(FROG_BTN_A)) {
+    if (vanta_confirm_off) { /* the Power menu takes every button */
+        if (input_was_pressed(FROG_BTN_B)) {
             vanta_confirm_off = false;
-            request_builtin_launch(SHUTDOWN_BIN); /* as the Shutdown app does */
-        } else if (input_was_pressed(FROG_BTN_B)) {
+        } else if (input_was_pressed(FROG_BTN_A)) { /* a new press only */
             vanta_confirm_off = false;
+            /* as the Reboot and Shutdown apps do */
+            request_builtin_launch(vanta_power_row ? SHUTDOWN_BIN : REBOOT_BIN);
+        } else if (input_was_pressed(FROG_BTN_UP) && vanta_power_row) {
+            vanta_power_row = 0;
+            ui_menu_tick();
+        } else if (input_was_pressed(FROG_BTN_DOWN) && !vanta_power_row) {
+            vanta_power_row = 1;
+            ui_menu_tick();
         }
         return;
     }
@@ -4216,8 +4234,10 @@ static void handle_vanta_home(void) {
     if (vanta_focus.row == VH_ROW_POWER) {
         if (access(SHUTDOWN_BIN, X_OK) != 0)
             ui_toast_show("Shutdown is not available");
-        else
+        else {
             vanta_confirm_off = true;
+            vanta_power_row = 1; /* Switch off */
+        }
     } else if (vanta_focus.row == VH_ROW_RECENT) {
         if (vanta_focus.tile < recents) {
             /* the list moves when a game starts, so keep our own copy */
@@ -10857,7 +10877,7 @@ void retro_run(void) {
             sig = sig*33u + (unsigned)selected_index;
             sig = sig*33u + (unsigned)scroll_offset;
             sig = sig*33u + (unsigned)(switch_home_open * 8 + switch_home_index);
-            sig = sig*33u + (unsigned)vanta_confirm_off;
+            sig = sig*33u + (unsigned)(vanta_confirm_off * (1 + vanta_power_row));
             if (switch_home_view() && switch_home_vanta()) /* battery: twice a minute */
                 sig = sig*33u + (unsigned)(vanta_focus.row * 64 + vanta_focus.card * 16 +
                           vanta_focus.tile) + (unsigned)(time(NULL) / 30) * 128u;
