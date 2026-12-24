@@ -503,6 +503,12 @@ enum { MAIN_TAB_RECENTS, MAIN_TAB_GAMES, MAIN_TAB_APPS, MAIN_TAB_SETTINGS };
 static uint16_t *view_transition_old = NULL;
 static uint16_t *view_transition_out = NULL;
 static int view_transition_frame = VIEW_TRANSITION_FRAMES + 1;
+/* VANTA: Home slide. The old Home picture slides out while the new one slides in. */
+#define HOME_SLIDE_FRAMES 8
+static uint16_t *home_slide_old = NULL;
+static uint16_t *home_slide_out = NULL;
+static int home_slide_frame = HOME_SLIDE_FRAMES + 1;
+static int home_slide_dir = 1;
 static int is_app_folder_name(const char *name);
 static bool is_psp_folder(const char *folder);
 static char ui_toast_text[96] = "";
@@ -526,6 +532,8 @@ static int port_error_file_count = 0;
 static Thumbnail port_error_qr;
 static void ui_toast_show(const char *text);
 static void ui_transition_start(int direction);
+static void home_slide_start(int dir);
+static bool home_slide_active(void);
 static void system_labels_refresh(void);
 #define SYSTEM_CAROUSEL_FRAMES 12
 static int system_carousel_frame = SYSTEM_CAROUSEL_FRAMES + 1;
@@ -4928,6 +4936,51 @@ static const uint16_t *ui_transition_compose(void) {
     return view_transition_out;
 }
 
+static bool home_slide_active(void) {
+    return home_slide_frame < HOME_SLIDE_FRAMES;
+}
+
+/* dir = +1: new picture comes in from the right (pressed RIGHT); -1: from the left. */
+static void home_slide_start(int dir) {
+    if (!settings_anim || !framebuffer) return;
+    size_t bytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
+    if (!home_slide_old) home_slide_old = malloc(bytes);
+    if (!home_slide_out) home_slide_out = malloc(bytes);
+    if (!home_slide_old || !home_slide_out) return;
+    /* Start from what is on screen right now: mid-slide that is the composed frame. */
+    memcpy(home_slide_old, home_slide_active() ? home_slide_out : framebuffer, bytes);
+    home_slide_dir = dir < 0 ? -1 : 1;
+    home_slide_frame = 0;
+    view_transition_frame = VIEW_TRANSITION_FRAMES + 1;   /* never fade and slide at once */
+}
+
+static const uint16_t *home_slide_compose(const uint16_t *now) {
+    if (!home_slide_active() || !home_slide_old || !home_slide_out) return now;
+    if (!settings_anim) { home_slide_frame = HOME_SLIDE_FRAMES + 1; return now; }
+    int w = SCREEN_WIDTH, h = SCREEN_HEIGHT;
+    /* ease-out cubic: fast start, gentle stop */
+    float t = (float)(home_slide_frame + 1) / (float)HOME_SLIDE_FRAMES;
+    float u = 1.0f - t;
+    int off = (int)((1.0f - u * u * u) * (float)w + 0.5f);
+    if (off < 0) off = 0;
+    if (off > w) off = w;
+    size_t keep = (size_t)(w - off), take = (size_t)off;
+    for (int y = 0; y < h; y++) {
+        const uint16_t *o = home_slide_old + (size_t)y * w;
+        const uint16_t *n = now + (size_t)y * w;
+        uint16_t *d = home_slide_out + (size_t)y * w;
+        if (home_slide_dir > 0) {          /* content moves left */
+            if (keep) memcpy(d, o + off, keep * sizeof(uint16_t));
+            if (take) memcpy(d + keep, n, take * sizeof(uint16_t));
+        } else {                           /* content moves right */
+            if (take) memcpy(d, n + keep, take * sizeof(uint16_t));
+            if (keep) memcpy(d + take, o, keep * sizeof(uint16_t));
+        }
+    }
+    home_slide_frame++;
+    return home_slide_out;
+}
+
 static bool system_carousel_is_animating(void) {
     return horizontal_system_view() && settings_anim &&
            system_carousel_frame <= SYSTEM_CAROUSEL_FRAMES;
@@ -5653,10 +5706,20 @@ static void handle_input(void) {
             if (input_repeat(FROG_BTN_DOWN) && switch_home_index + 1 < item_count)
                 switch_home_index++;
         } else {
-            if (input_repeat(FROG_BTN_LEFT))
+            int before = switch_home_index, dir = 0;
+            if (input_repeat(FROG_BTN_LEFT)) {
                 switch_home_index = (switch_home_index + item_count - 1) % item_count;
-            if (input_repeat(FROG_BTN_RIGHT))
+                dir = -1;
+            }
+            if (input_repeat(FROG_BTN_RIGHT)) {
                 switch_home_index = (switch_home_index + 1) % item_count;
+                dir = 1;
+            }
+            /* 4 buttons per Home page: slide when the page changes, fade within a page */
+            if (switch_home_index != before && dir) {
+                if (switch_home_index / 4 != before / 4) home_slide_start(dir);
+                else ui_transition_start(dir);
+            }
         }
         if (input_was_pressed(FROG_BTN_START)) {
             switch_main_tab(MAIN_TAB_SETTINGS);
@@ -6516,6 +6579,9 @@ void retro_deinit(void) {
     free(framebuffer); framebuffer = NULL;
     free(view_transition_old); view_transition_old = NULL;
     free(view_transition_out); view_transition_out = NULL;
+    free(home_slide_old); home_slide_old = NULL;
+    free(home_slide_out); home_slide_out = NULL;
+    home_slide_frame = HOME_SLIDE_FRAMES + 1;
     free(games_tab_entries); games_tab_entries = NULL;
     games_tab_entry_count = 0;
     free_thumbnail(&port_error_qr);
@@ -7244,6 +7310,7 @@ void retro_run(void) {
         unsigned sig = 5381u;
         sig = sig*33u + (unsigned)ui_toast_frames;
         sig = sig*33u + (unsigned)view_transition_frame;
+        sig = sig*33u + (unsigned)home_slide_frame;
         /* Include modal state in the presentation signature.  Without this,
          * B correctly cancelled USB mode but the compositor skipped the next
          * frame, leaving the old "USB MTP READY" framebuffer on screen until
@@ -7301,6 +7368,7 @@ void retro_run(void) {
                  pill_animation_active(&menu_pill_animation) ||
                  activity_marquee_active() || system_grid_marquee_active() ||
                  view_transition_frame <= VIEW_TRANSITION_FRAMES ||
+                 home_slide_active() ||
                  ui_toast_frames > 0 || usb_mode_confirm_active || usb_mode_initiated_active;
         last_sig = sig; first = 0;
     }
@@ -7506,6 +7574,9 @@ void retro_run(void) {
     }
 
     const uint16_t *present = ui_transition_compose();
+    if (switch_home_view() && !search_kbd_active && !core_picker_active &&
+        !remap_wizard_active) present = home_slide_compose(present);
+    else home_slide_frame = HOME_SLIDE_FRAMES + 1;   /* left Home mid-slide: stop */
     if (screenshot_pending) {
         screenshot_pending = false;
         ui_toast_show(save_ui_screenshot(present) ? "Screenshot saved" : "Screenshot failed");
