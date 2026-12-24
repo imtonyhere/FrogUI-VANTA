@@ -17,6 +17,10 @@ void font_load_file(const char *font_filename);
 void font_set_size(int pixels);
 void font_set_render_scale(int percent);
 
+/* Draw at an exact pixel size whatever the UI font setting is; 0 returns to
+ * the setting. */
+void font_set_pixel_size(int pixels);
+
 // Retrieve current base UI font size in points/pixels.
 int font_get_size(void);
 

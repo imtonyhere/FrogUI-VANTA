@@ -1,7 +1,7 @@
 /* Unit test for vanta_badges.c. Build and run from the repo root with a host
  * compiler:
  *   cc -Wall -I. tests/test_vanta_badges.c vanta_badges.c -o /tmp/tvb && /tmp/tvb
- * or with the MIPS cross compiler and qemu-mipsel. */
+ * or with the MIPS cross compiler (-EL -static) and qemu-mipsel. */
 #include "../vanta_badges.h"
 
 #include <stdio.h>
@@ -78,10 +78,61 @@ int main(void) {
     text(S, "garbage\n\n\t\t\n5\tabc\t/mnt/sdcard/roms/gb/x.gb\n"
             "5\t-40\t/mnt/sdcard/roms/gb/x.gb\n5\t40\t\n5\t40\n"
             "5\t40x\t/mnt/sdcard/roms/gb/x.gb\n"
-            "5\t99999999999999999999\t/mnt/sdcard/roms/gb/huge.gb\n");
+            "5\t99999999999999999999\t/mnt/sdcard/roms/gb/huge.gb\n"
+            "5\t86401\t/mnt/sdcard/roms/gb/long.gb\n"
+            "x\t40\t/mnt/sdcard/roms/gb/x.gb\n"
+            "\t40\t/mnt/sdcard/roms/gb/x.gb\n"
+            "-5\t40\t/mnt/sdcard/roms/gb/x.gb\n"
+            "5\t40\troms/gb/x.gb\n"
+            "5\t40\t/mnt/sdcard/roms/gb/x\ty.gb\n"
+            /* a line cut by power-off, joined with the next one */
+            "1791634273\t101791634291\t5\t/mnt/sdcard/roms/gb/x.gb\n"
+            "1791634273\t1791634291\t40\t/mnt/sdcard/roms/gb/x.gb\n");
     b = run(0);
-    EQ(b.value[VB_QUICK_DRAW], 1); /* only the huge one, capped at 24 h */
+    for (int i = 0; i < VB_COUNT; i++) EQ(b.value[i], 0);
+    text(S, "5\t86400\t/mnt/sdcard/roms/gb/day.gb\n");
+    b = run(0);
     EQ(b.value[VB_MARATHON], 24);
+
+    /* console programs and the e-book reader are not games */
+    text(S, "0\t60\t/mnt/sdcard/cubegm/cores/frogshell_libretro.so\n"
+            "0\t60\t/mnt/sdcard/roms/epub/books\n"
+            "0\t60\t/mnt/sdcard/roms/EPUB/books/a.epub\n"
+            "0\t60\t/mnt/sdcard/roms/epubx/game.gb\n"
+            "0\t60\t/mnt/sdcard/cubegm/cores/frogshell_libretro.so\n");
+    text(V, "boot\t0\n");
+    b = run(0);
+    EQ(b.value[VB_QUICK_DRAW], 1);
+    EQ(b.value[VB_COLLECTOR], 1);
+    EQ(b.value[VB_EXPLORER], 1);
+    EQ(b.value[VB_COMEBACK], 0);
+    EQ(b.value[VB_REGULAR], 1);
+    EQ(b.value[VB_HAT_TRICK], 0);
+
+    /* no final newline, with power-on marks: the last line still counts */
+    text(S, "0\t60\t/r/roms/gb/a\n0\t60\t/r/roms/gb/b\n0\t60\t/r/roms/gb/c");
+    text(V, "boot\t2\n");
+    b = run(0);
+    EQ(b.value[VB_QUICK_DRAW], 3);
+    EQ(b.value[VB_REGULAR], 1);
+    text(V, "boot\t0\nboot\t3"); /* mark without newline, nothing after it */
+    b = run(0);
+    EQ(b.value[VB_REGULAR], 1);
+    EQ(b.value[VB_HAT_TRICK], 1);
+
+    /* comeback once the 4096-game table is full */
+    {
+        FILE *f = fopen(S, "w");
+        for (int i = 0; i < 4096; i++) fprintf(f, "0\t60\t/r/roms/gb/g%d\n", i);
+        fputs("0\t60\t/r/roms/gb/extra\n0\t60\t/r/roms/gb/g0\n"
+              "0\t60\t/r/roms/gb/extra\n0\t60\t/r/roms/gb/g0\n"
+              "0\t60\t/r/roms/gb/g0\n", f);
+        fclose(f);
+        text(V, "");
+        b = run(0);
+        EQ(b.value[VB_COLLECTOR], 4096);
+        EQ(b.value[VB_COMEBACK], 2); /* g0 twice; untracked "extra" never */
+    }
 
     /* torn write (NUL bytes) does not swallow the next line */
     {
@@ -173,6 +224,16 @@ int main(void) {
     g = vanta_update(S, V, L, 0, &b);
     EQ(b.level[VB_CURATOR], 2);
 
+    /* an existing saved file is replaced */
+    {
+        int first[VB_COUNT] = {1, 2, 3}, second[VB_COUNT] = {4, 5, 6, 7}, got[VB_COUNT];
+        EQ(vanta_save(L, first), 0);
+        EQ(vanta_save(L, second), 0);
+        vanta_load_saved(L, got);
+        for (int i = 0; i < VB_COUNT; i++) EQ(got[i], second[i]);
+        unlink(L);
+    }
+
     /* broken saved file */
     text(L, "junk\nCollector\t99\r\nHat Trick\t4\nMarathon\t-3\nNobody\t5\n");
     int saved[VB_COUNT];
@@ -181,6 +242,19 @@ int main(void) {
     EQ(saved[VB_HAT_TRICK], 4);
     EQ(saved[VB_MARATHON], 0);
     EQ(vanta_save("/no/such/dir/levels", saved), -1);
+
+    /* a failed save: the same gain is announced once per run */
+    unlink(L);
+    text(S, "0\t60\t/mnt/sdcard/roms/gb/a.gb\n");
+    g = vanta_update(S, V, "/no/such/dir/levels", 0, &b);
+    EQ(g, (1u << VB_COLLECTOR) | (1u << VB_EXPLORER));
+    g = vanta_update(S, V, "/no/such/dir/levels", 0, &b);
+    EQ(g, 0);
+    EQ(b.level[VB_COLLECTOR], 1);
+    g = vanta_update(S, V, L, 0, &b); /* card writable again: saved, not re-announced */
+    EQ(g, 0);
+    vanta_load_saved(L, saved);
+    EQ(saved[VB_COLLECTOR], 1);
 
     unlink(S); unlink(V); unlink(L); rmdir(dir);
     printf("%d checks, %d failures\n", checks, failures);

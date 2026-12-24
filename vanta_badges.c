@@ -5,6 +5,9 @@
  * lines at that moment) and the favourites count. The console has no real
  * clock, so start times are never used.
  *
+ * Damaged lines and non-game paths (console programs, the e-book reader) are
+ * ignored for every count.
+ *
  * Everything is streamed; memory use is fixed whatever the file sizes. */
 #include "vanta_badges.h"
 
@@ -16,7 +19,8 @@
 #include <unistd.h>
 
 #define LINE_CAP 1536              /* longer lines are skipped */
-#define SESSION_CAP_SECONDS 86400L /* one session never counts for more */
+#define SESSION_MAX_SECONDS 86400L /* longer is a damaged line */
+#define PROGRAM_DIR "/mnt/sdcard/cubegm/"
 #define GAME_SLOTS 8192            /* hash table, power of two */
 #define GAME_CAP 4096              /* distinct games tracked */
 #define FOLDER_CAP 64
@@ -65,7 +69,7 @@ static int read_line(FILE *f, char *buf, size_t cap, int *bad) {
     size_t n = 0;
     int c, any = 0;
     *bad = 0;
-    while ((c = getc(f)) != EOF) {
+    while ((c = getc_unlocked(f)) != EOF) {
         any = 1;
         if (c == '\n') break;
         if (c == '\0' || n + 1 >= cap) *bad = 1;
@@ -118,6 +122,22 @@ static int console_folder(const char *path, const char **start, size_t *len) {
     *start = prev;
     *len = (size_t)(last - prev);
     return 1;
+}
+
+/* One session line, "start<TAB>seconds<TAB>/path". Returns the path and sets
+ * *seconds, or NULL for a damaged line, a short session or a non-game. */
+static const char *parse_session(const char *line, long *seconds) {
+    const char *tab, *end, *folder;
+    size_t len;
+    if (parse_number(line, '\t', &tab) < 0) return NULL;
+    *seconds = parse_number(tab + 1, '\t', &end);
+    if (*seconds < VB_MIN_SECONDS || *seconds > SESSION_MAX_SECONDS) return NULL;
+    const char *path = end + 1;
+    if (path[0] != '/' || strchr(path, '\t')) return NULL;
+    if (!strncasecmp(path, PROGRAM_DIR, sizeof PROGRAM_DIR - 1)) return NULL;
+    if (console_folder(path, &folder, &len) && len == 4 &&
+        !strncasecmp(folder, "epub", 4)) return NULL;
+    return path;
 }
 
 typedef struct { uint64_t hash; long seconds; } Game;
@@ -197,12 +217,9 @@ void vanta_compute(const char *sessions_path, const char *visits_path,
                 next++;
             }
             if (bad) continue;
-            const char *tab = strchr(line, '\t'), *end;
-            if (!tab) continue;
-            long seconds = parse_number(tab + 1, '\t', &end);
-            const char *path = seconds < 0 ? "" : end + 1;
-            if (seconds < VB_MIN_SECONDS || !*path) continue;
-            if (seconds > SESSION_CAP_SECONDS) seconds = SESSION_CAP_SECONDS;
+            long seconds;
+            const char *path = parse_session(line, &seconds);
+            if (!path) continue;
 
             uint64_t hash = hash_bytes(path, strlen(path), 0);
             int is_new;
@@ -284,14 +301,20 @@ int vanta_save(const char *path, const int levels[VB_COUNT]) {
 
 unsigned vanta_update(const char *sessions_path, const char *visits_path,
                       const char *saved_path, int favourites, VantaBadges *out) {
+    /* Levels that could not be written, so they are not announced again. */
+    static int unsaved[VB_COUNT];
     int saved[VB_COUNT];
     unsigned gained = 0;
+    int rose = 0;
     vanta_compute(sessions_path, visits_path, favourites, out);
     vanta_load_saved(saved_path, saved);
     for (int b = 0; b < VB_COUNT; b++) {
-        if (out->level[b] > saved[b]) gained |= 1u << b;
-        else out->level[b] = saved[b];
+        int known = saved[b] > unsaved[b] ? saved[b] : unsaved[b];
+        if (out->level[b] > known) gained |= 1u << b;
+        else out->level[b] = known;
+        if (out->level[b] > saved[b]) rose = 1;
     }
-    if (gained) vanta_save(saved_path, out->level);
+    if (rose && vanta_save(saved_path, out->level) != 0)
+        memcpy(unsaved, out->level, sizeof unsaved);
     return gained;
 }
