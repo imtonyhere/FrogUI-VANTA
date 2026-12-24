@@ -547,9 +547,15 @@ static void badges_close(void);
 static void switch_main_tab(int target);
 static bool switch_home_vanta(void);
 static bool launch_by_path(const char *path);
+static bool launch_write_failed; /* why the last launch_by_path() said no */
+static void launch_failed_toast(void) {
+    ui_toast_show(launch_write_failed ? "Could not start the game"
+                                      : "No emulator for this game");
+}
 static void vanta_activate(void);
-static int lib_art_ok = -1; /* Game Library art: -1 not checked */
 static void library_enter(void);
+static void library_tick(void);
+static void vanta_home_free(void);
 static void library_close(void);
 static int library_available(void);
 static void save_games_tab_entries(void);
@@ -3626,7 +3632,6 @@ static void vanta_activate(void) {
     if (render_theme_current()->home_layout != RENDER_HOME_VANTA) {
         vanta_home_free();
         library_close();
-        lib_art_ok = -1;
         vanta_present = -1;
         vanta_missing_notice = false;
         return;
@@ -3691,40 +3696,41 @@ static int vanta_measure(const char *text, void *context) {
     return font_measure_text(text);
 }
 
-/* Box art, cropped to fill w x h, if there is any; else a colour picked by
- * name, darker towards the bottom. Returns 1 for box art. */
-static int vanta_cover_pixels(uint16_t *out, int w, int h, const char *path,
-                              const char *name) {
+/* The plain tile: a colour picked by name, darker towards the bottom. */
+static void vanta_cover_fill(uint16_t *out, int w, int h, const char *name) {
     static const uint32_t palette[VANTA_COLOURS] = {
         0xbe3a5a, 0xe28c28, 0x3a8658, 0x4276cd, 0xc4403a,
         0x34926a, 0x8e54ba, 0x2492bc, 0xce8826
     };
-    Thumbnail art = {0};
-    int boxed = (load_game_artwork(path, ARTWORK_BOXART, &art) ||
-                 load_game_artwork(path, ARTWORK_TITLE_SCREEN, &art)) &&
-                art.data && art.width > 0 && art.height > 0;
     uint32_t c = palette[vanta_name_colour(name, VANTA_COLOURS)];
-    int crop_w = boxed ? art.width : 0, crop_h = boxed ? art.height : 0;
-    if (crop_w * h > crop_h * w) crop_w = crop_h * w / h;
-    else crop_h = crop_w * h / w;
     for (int y = 0; y < h; y++) {
         int fade = 100 - 55 * y / h;
         uint16_t flat = BADGES_565(((c >> 16) & 255) * fade / 100,
                                    ((c >> 8) & 255) * fade / 100,
                                    (c & 255) * fade / 100);
-        for (int x = 0; x < w; x++) {
-            uint16_t pixel = flat;
-            if (boxed) {
-                int sx = (art.width - crop_w) / 2 + x * crop_w / w;
-                int sy = (art.height - crop_h) / 2 + y * crop_h / h;
-                size_t at = (size_t)sy * art.width + sx;
-                if (!art.alpha || art.alpha[at] >= 128) pixel = art.data[at];
-            }
-            out[y * w + x] = pixel;
-        }
+        for (int x = 0; x < w; x++) out[y * w + x] = flat;
     }
-    free_thumbnail(&art);
-    return boxed;
+}
+
+/* Box art, or failing that a title screen. */
+static int vanta_load_art(const char *path, Thumbnail *art) {
+    return (load_game_artwork(path, ARTWORK_BOXART, art) ||
+            load_game_artwork(path, ARTWORK_TITLE_SCREEN, art)) &&
+           art->data && art->width > 0 && art->height > 0;
+}
+
+/* Box art cropped to fill w x h, over the plain tile. */
+static void vanta_cover_art(uint16_t *out, int w, int h, const Thumbnail *art) {
+    int crop_w = art->width, crop_h = art->height;
+    if (crop_w * h > crop_h * w) crop_w = crop_h * w / h;
+    else crop_h = crop_w * h / w;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            int sx = (art->width - crop_w) / 2 + x * crop_w / w;
+            int sy = (art->height - crop_h) / 2 + y * crop_h / h;
+            size_t at = (size_t)sy * art->width + sx;
+            if (!art->alpha || art->alpha[at] >= 128) out[y * w + x] = art->data[at];
+        }
 }
 
 /* The name on a coloured tile: upper case, top left, made smaller (down to
@@ -3749,10 +3755,16 @@ static void vanta_cover_name(uint16_t *fb, int left, int top, int w, int h,
 
 static void vanta_tile_draw(uint16_t *fb, int slot, const RecentGame *game) {
     int left = 16 + slot * 70, top = 98;
+    char name[256]; /* without .p8.png and the like */
+    vanta_title(game->full_path, 0, name, sizeof name);
     if (strcmp(vanta_art.path[slot], game->full_path)) {
+        Thumbnail art = {0};
         snprintf(vanta_art.path[slot], sizeof vanta_art.path[slot], "%s", game->full_path);
-        vanta_art.boxed[slot] = vanta_cover_pixels(vanta_art.tile[slot], VANTA_TILE,
-                VANTA_TILE, game->full_path, game->game_name);
+        vanta_cover_fill(vanta_art.tile[slot], VANTA_TILE, VANTA_TILE, name);
+        vanta_art.boxed[slot] = vanta_load_art(game->full_path, &art);
+        if (vanta_art.boxed[slot])
+            vanta_cover_art(vanta_art.tile[slot], VANTA_TILE, VANTA_TILE, &art);
+        free_thumbnail(&art);
         for (int y = 0; y < VANTA_TILE; y++)
             for (int x = 0; x < VANTA_TILE; x++) { /* doubled coordinates */
                 int dx = 2 * x + 1 < 16 ? 16 - (2 * x + 1) :
@@ -3768,7 +3780,7 @@ static void vanta_tile_draw(uint16_t *fb, int slot, const RecentGame *game) {
                 fb[(size_t)(top + y) * SCREEN_WIDTH + left + x] =
                     vanta_art.tile[slot][y * VANTA_TILE + x];
     if (!vanta_art.boxed[slot])
-        vanta_cover_name(fb, left, top, VANTA_TILE, VANTA_TILE, 11, game->game_name);
+        vanta_cover_name(fb, left, top, VANTA_TILE, VANTA_TILE, 11, name);
 }
 
 /* A thin circle of radius r (in pixels), centred between four pixels. */
@@ -3839,8 +3851,9 @@ static void render_vanta_home(uint16_t *fb) {
     int tile_x = 16 + vanta_focus.tile * 70, game = vanta_focus.tile < recents;
     if (vanta_img(&vanta_art.ring, "tile_focus.png", 72, 72, 1))
         badges_blit(fb, &vanta_art.ring, 0, 0, 72, 72, tile_x - 6, 98 - 6);
-    badges_text(fb, game ? games[vanta_focus.tile]->game_name : "All recent games",
-                308, 116, 18, 316, 0, BADGES_TEXT);
+    char title[256] = "All recent games";
+    if (game) vanta_title(games[vanta_focus.tile]->full_path, 0, title, sizeof title);
+    badges_text(fb, title, 308, 116, 18, 316, 0, BADGES_TEXT);
     vanta_circle(fb, 318, 141, 10, BADGES_TEXT);
     badges_text(fb, "A", 318, 141, 12, 16, 1, BADGES_TEXT);
     badges_text(fb, game ? "Play" : "Open list", 336, 141, 13, 200, 0, BADGES_MUTED);
@@ -3880,7 +3893,7 @@ static void handle_vanta_home(void) {
             if (!launch_by_path(path)) {
                 vanta_focus.tile = tile;
                 vanta_focus_save();
-                ui_toast_show("No emulator for this game");
+                launch_failed_toast();
             }
         } else {
             ui_transition_start(1);
@@ -3914,6 +3927,7 @@ static void handle_vanta_home(void) {
 #define VL_SHOWN         (VL_COLS * VL_GRID_ROWS)
 #define VL_PANEL_W       160
 #define VL_PANEL_H       90
+#define VL_SETTLE_MS     150 /* slow work waits until the d-pad is still */
 
 enum { VL_ALL, VL_FAVOURITES, VL_RECENT, VL_SEARCH, VL_TABS };
 
@@ -3925,8 +3939,8 @@ typedef struct {
 
 typedef struct {
     char path[MAX_PATH_LEN]; /* what these pixels show */
-    int boxed;
-    uint16_t *px;
+    int looked, boxed;       /* box art searched for / found */
+    uint16_t *px, *wide;     /* grid tile and panel picture */
 } LibCover;
 
 static struct {
@@ -3940,9 +3954,11 @@ static struct {
     int recent[MAX_RECENT_GAMES], recent_count;
     BadgeImg bg, row[VL_LIST_ROWS], ring, launch, clock, pad, star_on, star_muted;
     int bg_tab;
-    LibCover cover[VL_SHOWN + 1]; /* the visible games, then the panel */
-    char stats_path[MAX_PATH_LEN];
-    char play_time[24], times[16];
+    /* the visible games, then a panel game that is scrolled off */
+    LibCover cover[VL_SHOWN + 1];
+    long long moved_ms;  /* last d-pad step */
+    int scan_pending;    /* the console changed, its folder is not read yet */
+    int art_pending;     /* a visible cover still wants its box art */
     unsigned revision; /* bumped on every change, to redraw */
 } lib;
 
@@ -3965,11 +3981,12 @@ static void library_free_art(void) {
     badge_img_free(&lib.star_muted);
     for (int i = 0; i <= VL_SHOWN; i++) {
         free(lib.cover[i].px);
+        free(lib.cover[i].wide);
         memset(&lib.cover[i], 0, sizeof lib.cover[i]);
     }
 }
 
-/* Checked once per theme activation; without the art the old list is used. */
+/* Checked at every opening; without the art the old list is used. */
 static int library_available(void) {
     static const struct { const char *name; int w, h; } files[] = {
         {"bg_tab0", 640, 480}, {"bg_tab1", 640, 480}, {"bg_tab2", 640, 480},
@@ -3980,8 +3997,6 @@ static int library_available(void) {
         {"clock", 16, 16}, {"pad", 16, 16}, {"star_on", 16, 16},
         {"star_muted", 16, 16}
     };
-    if (lib_art_ok >= 0) return lib_art_ok;
-    lib_art_ok = 0;
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
         char path[256];
         int w, h, channels;
@@ -3989,7 +4004,7 @@ static int library_available(void) {
         if (!stbi_info(path, &w, &h, &channels) || w != files[i].w || h != files[i].h)
             return 0;
     }
-    return lib_art_ok = 1;
+    return 1;
 }
 
 /* ---- the lists ---- */
@@ -4026,22 +4041,65 @@ static void library_console_root(char *out, size_t size) {
              lib.console_count ? lib.consoles[lib.console] : "");
 }
 
-/* The console folders FrogUI lists, with the number of entries in each. */
+/* FrogUI's listing of a folder, minus the folders that only hold pictures. */
+static void library_scan(const char *path) {
+    scan_directory(path);
+    int kept = 0;
+    for (int i = 0; i < entry_count; i++) {
+        if (entries[i].is_dir && vanta_art_folder(entries[i].name)) continue;
+        if (kept != i) entries[kept] = entries[i];
+        kept++;
+    }
+    entry_count = kept;
+}
+
+static VantaStat lib_stats[VL_STATS];
+
+static void library_session(const char *path, void *context) {
+    VantaStat *stat = vanta_stat(context, path, 1);
+    if (stat) stat->times++;
+}
+
+/* Both logs, read once per opening of the Library. */
+static void library_load_stats(void) {
+    memset(lib_stats, 0, sizeof lib_stats);
+    FILE *f = fopen("/mnt/sdcard/frogui/playtime.txt", "r");
+    char line[1100];
+    while (f && fgets(line, sizeof line, f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab++ = '\0';
+        tab[strcspn(tab, "\r\n")] = '\0';
+        VantaStat *stat = vanta_stat(lib_stats, tab, 1);
+        if (stat && !stat->seconds) stat->seconds = atol(line);
+    }
+    if (f) fclose(f);
+    vanta_each_session(BADGES_SESSIONS, library_session, lib_stats);
+}
+
+/* The console folders FrogUI lists, with the number of entries in each.
+ * Consoles without games are left out. */
 static void library_scan_consoles(void) {
     scan_directory(ROMS_PATH);
     lib.console_count = 0;
-    for (int i = 0; i < entry_count && lib.console_count < VL_CONSOLES; i++) {
+    for (int i = 0; i < entry_count; i++) {
         const char *name = entries[i].name;
-        if (!entries[i].is_dir || is_app_folder_name(name) ||
-            strlen(name) >= sizeof lib.consoles[0]) continue;
+        if (!entries[i].is_dir || is_app_folder_name(name)) continue;
+        if (lib.console_count == VL_CONSOLES ||
+            strlen(name) >= sizeof lib.consoles[0]) {
+            char message[320];
+            snprintf(message, sizeof message, "library: console left out: %s", name);
+            dbg(message);
+            continue;
+        }
         strcpy(lib.consoles[lib.console_count++], name);
     }
     int kept = 0;
     for (int i = 0; i < lib.console_count; i++) {
         char path[MAX_PATH_LEN];
         snprintf(path, sizeof path, "%s/%s", ROMS_PATH, lib.consoles[i]);
-        scan_directory(path);
-        if (!entry_count && settings_hide_empty) continue;
+        library_scan(path);
+        if (!entry_count) continue;
         if (kept != i) strcpy(lib.consoles[kept], lib.consoles[i]);
         lib.counts[kept++] = entry_count;
     }
@@ -4051,8 +4109,9 @@ static void library_scan_consoles(void) {
 /* Fill the current tab's list; the grid goes back to the top. */
 static void library_load(void) {
     lib.item = lib.row_first = 0;
+    lib.scan_pending = 0;
     if (lib.tab == VL_ALL && lib.console_count) {
-        scan_directory(lib.folder);
+        library_scan(lib.folder);
     } else if (lib.tab == VL_RECENT) {
         static const char *const app_cores[] = {
             EBOOK_BIN, IMAGE_BIN, VIDEO_BIN, ROCKBOX_BIN, FROGGYREADER_CORE, NULL
@@ -4068,10 +4127,23 @@ static void library_load(void) {
     }
 }
 
+/* Only the list moves; the folder is read once the d-pad rests. */
 static void library_set_console(int console) {
     lib.console = console;
     library_console_root(lib.folder, sizeof lib.folder);
-    library_load();
+    lib.item = lib.row_first = 0;
+    lib.scan_pending = 1;
+}
+
+/* Called every frame: does the work that waited for the d-pad to rest. */
+static void library_tick(void) {
+    if (search_kbd_active || monotonic_ms() - lib.moved_ms < VL_SETTLE_MS) return;
+    if (lib.scan_pending) {
+        library_load();
+        lib.revision++;
+    } else if (lib.art_pending) {
+        lib.revision++; /* redraw: one more cover is decoded */
+    }
 }
 
 /* Put the grid on the game at this path, if the list holds it. */
@@ -4130,6 +4202,10 @@ static int library_read_place(void) {
 static void library_enter(void) {
     ui_transition_start(1);
     switch_home_open = 0;
+    vanta_home_free(); /* decoded again on return; keeps the peak down */
+    lib.moved_ms = 0;
+    lib.art_pending = 0;
+    library_load_stats();
     library_scan_consoles();
     lib.tab = lib.back_tab =
         lib_place.tab >= VL_ALL && lib_place.tab < VL_SEARCH ? lib_place.tab : VL_ALL;
@@ -4145,7 +4221,6 @@ static void library_enter(void) {
     library_load();
     lib.in_grid = lib_place.in_grid && library_count() > 0;
     if (lib_place.focus[0]) library_find(lib_place.focus);
-    lib.stats_path[0] = '\0';
     lib.revision++;
     viewing_library = true;
 }
@@ -4186,10 +4261,17 @@ static void library_search_closed(void) {
         library_load();
     } else {
         viewing_search = false;
-        int kept = 0; /* music, videos and books are not games */
+        int kept = 0; /* only what the browser would show as a game */
+        size_t roms = strlen(ROMS_PATH);
+        char ports[MAX_PATH_LEN];
+        snprintf(ports, sizeof ports, "%s/ports", ROMS_PATH);
+        int have_ports = access(ports, F_OK) == 0;
         for (int i = 0; i < search_results_count; i++) {
             const char *folder = get_console_folder(search_results[i].path);
             if (folder && is_app_folder_name(folder)) continue;
+            const char *path = search_results[i].path;
+            if (!strncmp(path, ROMS_PATH, roms) && path[roms] == '/' &&
+                vanta_search_hidden(path + roms + 1, have_ports)) continue;
             if (kept != i) search_results[kept] = search_results[i];
             kept++;
         }
@@ -4200,40 +4282,52 @@ static void library_search_closed(void) {
     lib.revision++;
 }
 
+/* The console folder as the browser sees it: taken from the folder the game is
+ * in, so that a port gives "ports" and not the launcher's file name. */
+static const char *library_folder_of(const char *path) {
+    char parent[MAX_PATH_LEN];
+    snprintf(parent, sizeof parent, "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (slash) *slash = '\0';
+    return get_console_folder(parent);
+}
+
 /* The core and name FrogUI's browser uses for a favourite. */
 static const char *library_favourite_key(const char *path, char *name, size_t size) {
     const char *slash = strrchr(path, '/');
     snprintf(name, size, "%s", slash ? slash + 1 : path);
     char *dot = strrchr(name, '.');
     if (dot) *dot = '\0';
-    const char *core = get_core_for_folder(get_console_folder(path));
+    const char *core = get_core_for_folder(library_folder_of(path));
     return core ? core : get_core_for_extension(path);
 }
 
-static const FavoriteGame *library_favourite(const char *path) {
+static int library_favourite(const char *path) {
     const FavoriteGame *list = favorites_get_list();
     for (int i = 0; i < favorites_get_count(); i++)
-        if (!strcmp(list[i].full_path, path)) return &list[i];
-    return NULL;
+        if (!strcmp(list[i].full_path, path)) return i;
+    return -1;
 }
 
 static void library_toggle_favourite(const LibItem *item) {
-    char name[256], core_name[64], game_name[256];
-    const FavoriteGame *found = library_favourite(item->path);
-    const char *core;
+    char name[256];
     if (item->is_dir) return;
-    if (found) { /* remove under the names it was saved with */
-        snprintf(core_name, sizeof core_name, "%s", found->core_name);
-        snprintf(game_name, sizeof game_name, "%s", found->game_name);
-        favorites_toggle(core_name, game_name, item->path);
+    int at = library_favourite(item->path);
+    const char *core = library_favourite_key(item->path, name, sizeof name);
+    if (at < 0 && !core) return;
+    switch (vanta_favourite_action(at, at < 0 && favorites_is_favorited(core, name),
+                                   favorites_get_count(), MAX_FAVORITES)) {
+    case VL_FAV_REMOVE:
+        favorites_remove_by_index(at);
         ui_toast_show("Removed from Favourites");
-    } else {
-        core = library_favourite_key(item->path, name, sizeof name);
-        if (!core) return;
-        if (favorites_get_count() >= MAX_FAVORITES) {
-            ui_toast_show("Favourites are full");
-            return;
-        }
+        break;
+    case VL_FAV_NAME_TAKEN:
+        ui_toast_show("A game with this name is already a favourite");
+        return;
+    case VL_FAV_FULL:
+        ui_toast_show("Favourites are full");
+        return;
+    default:
         favorites_toggle(core, name, item->path);
         ui_toast_show("Added to Favourites");
     }
@@ -4251,8 +4345,28 @@ static void library_launch(const LibItem *item) {
     library_write_place(); /* the launcher may stop us at once */
     if (!launch_by_path(path)) {
         unlink(VL_PLACE_FILE);
-        ui_toast_show("No emulator for this game");
+        launch_failed_toast();
     }
+}
+
+/* A on a folder opens it. A ScummVM folder with just one game starts it. */
+static void library_open_folder(const char *folder) {
+    char parent[MAX_PATH_LEN], game[MAX_PATH_LEN];
+    int from = lib.item;
+    snprintf(parent, sizeof parent, "%s", lib.folder);
+    snprintf(lib.folder, sizeof lib.folder, "%s", folder);
+    library_load();
+    lib.in_grid = library_count() > 0;
+    LibItem only;
+    if (strcasecmp(lib.consoles[lib.console], "scummvm") || entry_count != 1 ||
+        !library_item(0, &only) || only.is_dir) return;
+    snprintf(game, sizeof game, "%s", only.path);
+    snprintf(lib.folder, sizeof lib.folder, "%s", parent);
+    library_load();
+    lib.item = from; /* stay on the folder's tile */
+    lib.in_grid = 1;
+    snprintf(only.path, sizeof only.path, "%s", game);
+    library_launch(&only);
 }
 
 static void handle_library_input(void) {
@@ -4265,6 +4379,10 @@ static void handle_library_input(void) {
     bool l = input_was_pressed(FROG_BTN_L1), r = input_was_pressed(FROG_BTN_R1);
     if (key < 0 && !a && !b && !y && !l && !r) return;
     lib.revision++;
+    if (key >= 0) lib.moved_ms = monotonic_ms();
+    /* anything but another step in the console list needs the folder read */
+    if (lib.scan_pending && (a || b || y || l || r || key == VH_RIGHT))
+        library_load();
 
     LibItem item;
     if (l || r) {
@@ -4278,13 +4396,14 @@ static void handle_library_input(void) {
         library_console_root(root, sizeof root);
         if (lib.tab == VL_SEARCH) {
             library_set_tab(lib.back_tab);
-        } else if (lib.in_grid && lib.tab == VL_ALL && strcmp(lib.folder, root)) {
+        } else if (lib.tab == VL_ALL && lib.console_count && strcmp(lib.folder, root)) {
             char child[MAX_PATH_LEN]; /* up one folder, onto the one we left */
             snprintf(child, sizeof child, "%s", lib.folder);
             char *slash = strrchr(lib.folder, '/');
             if (slash) *slash = '\0';
             library_load();
             library_find(child);
+            lib.in_grid = library_count() > 0;
         } else if (lib.in_grid) {
             lib.in_grid = 0;
         } else {
@@ -4298,9 +4417,7 @@ static void handle_library_input(void) {
             lib.in_grid = library_count() > 0;
         } else if (library_item(lib.item, &item)) {
             if (item.is_dir) {
-                snprintf(lib.folder, sizeof lib.folder, "%s", item.path);
-                library_load();
-                lib.in_grid = library_count() > 0;
+                library_open_folder(item.path);
             } else {
                 library_launch(&item);
             }
@@ -4348,19 +4465,45 @@ static int vanta_rounded(int x, int y, int w, int h, int r) {
     return x >= 0 && y >= 0 && x < w && y < h && dx * dx + dy * dy <= r * r;
 }
 
-static void library_cover_draw(uint16_t *fb, LibCover *cover, const LibItem *item,
-                               int x, int y, int w, int h, int name_px) {
-    if (!cover->px) cover->px = malloc((size_t)w * h * sizeof *cover->px);
-    if (!cover->px) return;
+/* The cover slot for a game: the plain tile at once; box art, found once and
+ * cropped for both the grid and the panel, when *budget allows. */
+static LibCover *library_cover(int slot, const LibItem *item, int *budget) {
+    LibCover *cover = &lib.cover[slot];
+    if (!cover->px) cover->px = malloc(80 * 80 * sizeof *cover->px);
+    if (!cover->wide) cover->wide = malloc(VL_PANEL_W * VL_PANEL_H * sizeof *cover->wide);
+    if (!cover->px || !cover->wide) return NULL;
     if (strcmp(cover->path, item->path)) {
         snprintf(cover->path, sizeof cover->path, "%s", item->path);
-        cover->boxed = vanta_cover_pixels(cover->px, w, h, item->path, item->title);
+        cover->looked = cover->boxed = 0;
+        vanta_cover_fill(cover->px, 80, 80, item->title);
+        vanta_cover_fill(cover->wide, VL_PANEL_W, VL_PANEL_H, item->title);
     }
+    if (!cover->looked) {
+        if (*budget > 0) {
+            Thumbnail art = {0};
+            (*budget)--;
+            cover->looked = 1;
+            cover->boxed = vanta_load_art(item->path, &art);
+            if (cover->boxed) {
+                vanta_cover_art(cover->px, 80, 80, &art);
+                vanta_cover_art(cover->wide, VL_PANEL_W, VL_PANEL_H, &art);
+            }
+            free_thumbnail(&art);
+        } else {
+            lib.art_pending = 1;
+        }
+    }
+    return cover;
+}
+
+static void library_cover_draw(uint16_t *fb, const uint16_t *pixels, int boxed,
+                               const char *title, int x, int y, int w, int h,
+                               int name_px) {
     for (int j = 0; j < h; j++) {
         uint16_t *dst = fb + (size_t)(y + j) * SCREEN_WIDTH + x;
         for (int i = 0; i < w; i++) {
             if (!vanta_rounded(i, j, w, h, 8)) continue;
-            unsigned c = cover->px[j * w + i];
+            unsigned c = pixels[j * w + i];
             if (!vanta_rounded(i - 1, j, w, h, 8) || !vanta_rounded(i + 1, j, w, h, 8) ||
                 !vanta_rounded(i, j - 1, w, h, 8) || !vanta_rounded(i, j + 1, w, h, 8)) {
                 unsigned a = 36, k = 255 - a; /* faint white outline */
@@ -4371,7 +4514,7 @@ static void library_cover_draw(uint16_t *fb, LibCover *cover, const LibItem *ite
             dst[i] = (uint16_t)c;
         }
     }
-    if (!cover->boxed) vanta_cover_name(fb, x, y, w, h, name_px, item->title);
+    if (!boxed) vanta_cover_name(fb, x, y, w, h, name_px, title);
 }
 
 /* Text cut to max_w with "...", at the design size. */
@@ -4387,31 +4530,31 @@ static void library_icon(uint16_t *fb, BadgeImg *img, const char *name, int x, i
     if (vanta_img(img, name, 16, 16, 1)) badges_blit(fb, img, 0, 0, 16, 16, x, y);
 }
 
-static void library_panel(uint16_t *fb, const LibItem *item) {
-    const char *folder = get_console_folder(item->path);
+static void library_panel(uint16_t *fb, const LibItem *item,
+                          const LibCover *cover) {
+    const char *folder = library_folder_of(item->path);
     char console[64];
     snprintf(console, sizeof console, "%s", folder ? system_display_name(folder) : "");
-    library_cover_draw(fb, &lib.cover[VL_SHOWN], item, 454, 122,
-                       VL_PANEL_W, VL_PANEL_H, 13);
+    if (cover)
+        library_cover_draw(fb, cover->wide, cover->boxed, item->title, 454, 122,
+                           VL_PANEL_W, VL_PANEL_H, 13);
     library_text(fb, item->title, 456, 234, 20, 156, 0, BADGES_TEXT);
     library_text(fb, item->is_dir ? "Folder" : console, 456, 255, 13, 156, 0, BADGES_MUTED);
     if (item->is_dir) return; /* a folder has no play record */
     render_rounded_rect_alpha(fb, 456, 270, 156, 1, 0, 0xFFFF, 26);
 
-    if (strcmp(lib.stats_path, item->path)) { /* read the logs once per game */
-        snprintf(lib.stats_path, sizeof lib.stats_path, "%s", item->path);
-        vanta_play_time(playtime_lookup(item->path), lib.play_time, sizeof lib.play_time);
-        snprintf(lib.times, sizeof lib.times, "%d",
-                 vanta_count_sessions(BADGES_SESSIONS, item->path));
-    }
+    const VantaStat *stat = vanta_stat(lib_stats, item->path, 0);
+    char play_time[24], times[16];
+    vanta_play_time(stat ? stat->seconds : 0, play_time, sizeof play_time);
+    snprintf(times, sizeof times, "%d", stat ? stat->times : 0);
     library_icon(fb, &lib.clock, VL_ART_DIR "clock.png", 455, 278);
     badges_text(fb, "Play time", 476, 286, 13, 70, 0, BADGES_MUTED);
-    badges_text(fb, lib.play_time, 612, 286, 13, 68, 2, BADGES_TEXT);
+    badges_text(fb, play_time, 612, 286, 13, 68, 2, BADGES_TEXT);
     library_icon(fb, &lib.pad, VL_ART_DIR "pad.png", 455, 300);
     badges_text(fb, "Times played", 476, 308, 13, 90, 0, BADGES_MUTED);
-    badges_text(fb, lib.times, 612, 308, 13, 44, 2, BADGES_TEXT);
+    badges_text(fb, times, 612, 308, 13, 44, 2, BADGES_TEXT);
 
-    if (library_favourite(item->path)) {
+    if (library_favourite(item->path) >= 0) {
         library_icon(fb, &lib.star_on, VL_ART_DIR "star_on.png", 455, 330);
         badges_text(fb, "Favourite", 476, 338, 13, 136, 0, BADGES_565(0xfb, 0xbf, 0x24));
     } else {
@@ -4460,15 +4603,23 @@ static void render_library(uint16_t *fb) {
         badges_text(fb, number, 133, y + 16, 13, 22, 1, BADGES_TEXT);
     }
 
-    /* grid */
+    /* grid; empty while the console list is still moving */
+    lib.art_pending = 0;
+    if (lib.scan_pending) return;
     lib.row_first = vanta_scroll(lib.item / VL_COLS, lib.row_first, VL_GRID_ROWS,
                                  (count + VL_COLS - 1) / VL_COLS);
+    int budget = monotonic_ms() - lib.moved_ms >= VL_SETTLE_MS; /* one a frame */
+    int shown = lib.in_grid ? lib.item : 0; /* the panel's game */
+    LibCover *panel = NULL;
     LibItem item;
     for (int slot = 0; slot < VL_SHOWN; slot++) {
         int i = lib.row_first * VL_COLS + slot;
         int x = 174 + (slot % VL_COLS) * 90, y = 118 + (slot / VL_COLS) * 110;
         if (!library_item(i, &item)) break;
-        library_cover_draw(fb, &lib.cover[i % VL_SHOWN], &item, x, y, 80, 80, 11);
+        LibCover *cover = library_cover(i % VL_SHOWN, &item, &budget);
+        if (cover)
+            library_cover_draw(fb, cover->px, cover->boxed, item.title, x, y, 80, 80, 11);
+        if (i == shown) panel = cover;
         int on = lib.in_grid && i == lib.item;
         if (on && vanta_img(&lib.ring, VL_ART_DIR "focus80.png", 92, 92, 1))
             badges_blit(fb, &lib.ring, 0, 0, 92, 92, x - 6, y - 6);
@@ -4478,8 +4629,10 @@ static void render_library(uint16_t *fb) {
     if (!count)
         badges_text(fb, lib.tab == VL_SEARCH ? "No games found" : "No games here",
                     304, 200, 15, 240, 1, BADGES_MUTED);
-    else if (library_item(lib.in_grid ? lib.item : 0, &item))
-        library_panel(fb, &item);
+    else if (library_item(shown, &item)) {
+        if (!panel) panel = library_cover(VL_SHOWN, &item, &budget);
+        library_panel(fb, &item, panel);
+    }
 }
 
 static void render_activity_graph(uint16_t *fb) {
@@ -4897,7 +5050,7 @@ static void write_picoarch_skin(void) {
     fclose(s);
 }
 
-static void request_game_launch(const char *core_path, const char *rom_path) {
+static bool request_game_launch(const char *core_path, const char *rom_path) {
     char details[MAX_PATH_LEN * 2 + 32];
     snprintf(details, sizeof(details), "core=\"%s\" rom=\"%s\"",
              core_path ? core_path : "(null)", rom_path ? rom_path : "(null)");
@@ -4906,9 +5059,13 @@ static void request_game_launch(const char *core_path, const char *rom_path) {
     cube_set_i2so_output_muted(0);  /* game owns the audio path after exec */
     write_picoarch_skin();
     FILE *f = fopen(LAUNCH_FILE, "w");
-    if (!f) { dbg("failed to write launch file"); return; }
-    fprintf(f, "%s\n%s\n", core_path, rom_path);
-    fclose(f);
+    bool written = f && fprintf(f, "%s\n%s\n", core_path, rom_path) > 0;
+    if (f && fclose(f) != 0) written = false;
+    if (!written) {
+        dbg("failed to write launch file");
+        launch_write_failed = true;
+        return false;
+    }
     /* Record in recent games history */
     const char *rom_base = strrchr(rom_path, '/');
     rom_base = rom_base ? rom_base + 1 : rom_path;
@@ -4921,9 +5078,10 @@ static void request_game_launch(const char *core_path, const char *rom_path) {
     sync(); /* flush FAT32 before exec */
     dbg("launch file written, requesting shutdown");
     if (environ_cb) environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
+    return true;
 }
 
-static void request_standalone_launch(const char *bin_path, const char *rom_path) {
+static bool request_standalone_launch(const char *bin_path, const char *rom_path) {
     dbg("standalone_launch: start");
     /* Standalone apps own the whole screen. Match PicoArch/PCSX4ALL and hide
      * the stock fb1 OSD while they run; FrogUI re-enables it in retro_init. */
@@ -4932,9 +5090,14 @@ static void request_standalone_launch(const char *bin_path, const char *rom_path
     cube_set_i2so_output_muted(0);  /* standalone app owns the audio path */
     write_picoarch_skin();
     FILE *f = fopen(LAUNCH_FILE, "w");
-    if (!f) { dbg("standalone_launch: fopen failed"); return; }
-    fprintf(f, "standalone\n%s\n%s\n", bin_path, rom_path);
-    fclose(f);
+    bool written = f && fprintf(f, "standalone\n%s\n%s\n", bin_path, rom_path) > 0;
+    if (f && fclose(f) != 0) written = false;
+    if (!written) {
+        dbg("standalone_launch: could not write the launch file");
+        fb1_set_visible(1);
+        launch_write_failed = true;
+        return false;
+    }
     dbg("standalone_launch: file written");
     const char *rom_base = strrchr(rom_path, '/');
     rom_base = rom_base ? rom_base + 1 : rom_path;
@@ -4956,6 +5119,7 @@ static void request_standalone_launch(const char *bin_path, const char *rom_path
     dbg("standalone_launch: calling environ_cb SHUTDOWN");
     if (environ_cb) environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
     dbg("standalone_launch: after environ_cb");
+    return true;
 }
 
 /* Built-in utilities use the standalone exec contract but are not games and
@@ -5102,6 +5266,7 @@ static void run_search(void) {
  * launch the stored core_name directly and so missed the ps1-folder → standalone
  * pcsx4all preference (a ps1 favourite booted pcsx_rearmed instead). */
 static bool launch_by_path(const char *path) {
+    launch_write_failed = false;
     char themes_root[MAX_PATH_LEN], archive_root[MAX_PATH_LEN];
     snprintf(themes_root, sizeof themes_root, "%s/themes/", ROMS_PATH);
     snprintf(archive_root, sizeof archive_root, "%s/ARCHIVE/", SDCARD_BASE);
@@ -5109,8 +5274,7 @@ static bool launch_by_path(const char *path) {
     if ((strncmp(path, themes_root, strlen(themes_root)) == 0 ||
          strncmp(path, archive_root, strlen(archive_root)) == 0) && extension &&
         strcasecmp(extension, ".muxthm") == 0) {
-        request_standalone_launch(THEME_INSTALLER_BIN, path);
-        return true;
+        return request_standalone_launch(THEME_INSTALLER_BIN, path);
     }
     const char *folder = get_console_folder(path);
     char ports_root[MAX_PATH_LEN];
@@ -5118,8 +5282,7 @@ static bool launch_by_path(const char *path) {
     if (strncmp(path, ports_root, strlen(ports_root)) == 0 && folder &&
         extension &&
         strcasecmp(extension, ".sh") == 0) {
-        request_standalone_launch(path, path);
-        return true;
+        return request_standalone_launch(path, path);
     }
     /* Runtime assets are kept beside the launcher, but are not games. This
      * guard also protects stale favourites/recents created before the
@@ -5146,24 +5309,23 @@ static bool launch_by_path(const char *path) {
         dbg(msg);
     }
     if (ov)
-        request_game_launch(ov, path);         /* explicit override → libretro */
+        return request_game_launch(ov, path);         /* explicit override → libretro */
     else if (core) {
         /* ps1 folder maps to pcsx_rearmed by default but we prefer the standalone
          * pcsx4all when present; every other standalone (pico286/lgpt/rockbox) is
          * caught generically by is_standalone_bin on the resolved core path. */
         if (is_ps1_folder(folder) && access(PCSX4ALL_BIN, F_OK) == 0)
-            request_standalone_launch(PCSX4ALL_BIN, path);
+            return request_standalone_launch(PCSX4ALL_BIN, path);
         else if (is_psp_folder(folder) && access(PPSSPP_BIN, X_OK) == 0)
-            request_standalone_launch(PPSSPP_BIN, path);
+            return request_standalone_launch(PPSSPP_BIN, path);
         else if (is_standalone_bin(core) && access(core, F_OK) == 0)
-            request_standalone_launch(core, path);
+            return request_standalone_launch(core, path);
         else
-            request_game_launch(core, path);
+            return request_game_launch(core, path);
     } else {
         dbg("launch: no core mapping for path");
         return false;
     }
-    return true;
 }
 
 static void search_launch(int idx) {
@@ -7840,7 +8002,7 @@ void retro_init(void) {
     badges_check(&badges_data);
     vanta_focus_load();
     if (library_read_place() && switch_home_open && switch_home_vanta() &&
-        library_available())
+        !port_migration_active && library_available())
         library_enter();
     dbg("retro_init complete");
 }
@@ -8381,6 +8543,7 @@ void retro_run(void) {
     strncpy(old_path, current_path, sizeof old_path - 1);
     old_path[sizeof old_path - 1] = '\0';
     handle_input();
+    if (viewing_library) library_tick();
     if (vanta_missing_notice && !ui_toast_frames) { /* after any start-up message */
         ui_toast_show("VANTA pictures missing - using standard home");
         vanta_missing_notice = false;
@@ -8898,7 +9061,7 @@ void retro_run(void) {
         video_cb(present, SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_WIDTH * sizeof(uint16_t));
 }
 
-void retro_reset(void) { scan_directory(ROMS_PATH); strncpy(current_path, ROMS_PATH, MAX_PATH_LEN-1); }
+void retro_reset(void) { library_close(); scan_directory(ROMS_PATH); strncpy(current_path, ROMS_PATH, MAX_PATH_LEN-1); }
 
 unsigned retro_get_region(void)                                    { return RETRO_REGION_NTSC; }
 size_t   retro_serialize_size(void)                                { return 0; }

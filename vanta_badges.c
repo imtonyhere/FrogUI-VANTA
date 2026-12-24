@@ -265,18 +265,19 @@ void vanta_compute(const char *sessions_path, const char *visits_path,
         out->level[b] = vanta_level_for(b, out->value[b]);
 }
 
-int vanta_count_sessions(const char *sessions_path, const char *game_path) {
+void vanta_each_session(const char *sessions_path,
+                        void (*session)(const char *game_path, void *context),
+                        void *context) {
     FILE *f = fopen(sessions_path, "r");
-    if (!f) return 0;
+    if (!f) return;
     char line[LINE_CAP];
-    int bad, count = 0;
+    int bad;
     while (read_line(f, line, sizeof line, &bad)) {
         long seconds;
         const char *path = bad ? NULL : parse_session(line, &seconds);
-        if (path && !strcmp(path, game_path)) count++;
+        if (path) session(path, context);
     }
     fclose(f);
-    return count;
 }
 
 void vanta_load_saved(const char *path, int levels[VB_COUNT]) {

@@ -28,4 +28,26 @@ void vanta_title(const char *path, int is_dir, char *out, size_t size);
 void vanta_ellipsis(const char *text, char *out, size_t size, int max_width,
                     VantaMeasure measure, void *context);
 
+/* What Y does to a game. path_index: its place in the favourites (matched by
+ * path) or -1; name_taken: another favourite has the same core and name. */
+enum { VL_FAV_REMOVE, VL_FAV_ADD, VL_FAV_NAME_TAKEN, VL_FAV_FULL };
+int vanta_favourite_action(int path_index, int name_taken, int count, int max);
+
+/* 1 if the browser would not show this file (path below the roms folder). */
+int vanta_search_hidden(const char *relative, int have_ports);
+
+/* 1 for a folder that only holds pictures for the games beside it. */
+int vanta_art_folder(const char *name);
+
+/* Play time and times played by game, filled once from the logs. */
+#define VL_STATS 4096 /* power of two */
+typedef struct {
+    unsigned long long hash; /* 0: empty */
+    long seconds;
+    int times;
+} VantaStat;
+/* The entry for a path in a table of VL_STATS; NULL if absent (and not added,
+ * or the table is full). */
+VantaStat *vanta_stat(VantaStat *table, const char *path, int add);
+
 #endif

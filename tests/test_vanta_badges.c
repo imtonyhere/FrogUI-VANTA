@@ -25,6 +25,11 @@ static void put(const char *path, const char *data, size_t n) {
 }
 static void text(const char *path, const char *data) { put(path, data, strlen(data)); }
 
+static int seen[2]; /* a.gb, anything else */
+static void count_session(const char *path, void *context) {
+    ((int *)context)[strcmp(path, "/mnt/sdcard/roms/gb/a.gb") != 0]++;
+}
+
 static VantaBadges run(int favourites) {
     VantaBadges b;
     vanta_compute(S, V, favourites, &b);
@@ -224,12 +229,15 @@ int main(void) {
     g = vanta_update(S, V, L, 0, &b);
     EQ(b.level[VB_CURATOR], 2);
 
-    /* times played for one game */
+    /* every counted session is reported once */
     text(S, "0\t60\t/mnt/sdcard/roms/gb/a.gb\r\n0\t29\t/mnt/sdcard/roms/gb/a.gb\n"
             "0\t60\t/mnt/sdcard/roms/gb/a.gbc\njunk\n0\t45\t/mnt/sdcard/roms/gb/a.gb");
-    EQ(vanta_count_sessions(S, "/mnt/sdcard/roms/gb/a.gb"), 2);
-    EQ(vanta_count_sessions(S, "/mnt/sdcard/roms/gb/b.gb"), 0);
-    EQ(vanta_count_sessions("/no/such/file", "/mnt/sdcard/roms/gb/a.gb"), 0);
+    memset(seen, 0, sizeof seen);
+    vanta_each_session(S, count_session, seen);
+    EQ(seen[0], 2);
+    EQ(seen[1], 1);
+    vanta_each_session("/no/such/file", count_session, seen);
+    EQ(seen[0] + seen[1], 3);
 
     /* an existing saved file is replaced */
     {

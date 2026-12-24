@@ -28,8 +28,10 @@ int vanta_level_for(int badge, long value);
 void vanta_compute(const char *sessions_path, const char *visits_path,
                    int favourites, VantaBadges *out);
 
-/* Sessions of one game that count (30 s or more), as the badges read them. */
-int vanta_count_sessions(const char *sessions_path, const char *game_path);
+/* Call for every session that counts (30 s or more), as the badges read them. */
+void vanta_each_session(const char *sessions_path,
+                        void (*session)(const char *game_path, void *context),
+                        void *context);
 
 /* Highest levels ever earned. A missing file gives all zeros. */
 void vanta_load_saved(const char *path, int levels[VB_COUNT]);

@@ -77,6 +77,57 @@ int main(void) {
         STR(small, "abcd...");
     }
 
+    {
+        /* a long name costs a handful of measurements, not one per byte */
+        char big[200];
+        memset(big, 'a', sizeof big - 1);
+        big[sizeof big - 1] = '\0';
+        vanta_ellipsis(big, t, sizeof t, 80, measure, 0); STR(t, "aaaaa...");
+        vanta_ellipsis("ab   cdefgh", t, sizeof t, 60, measure, 0); STR(t, "ab...");
+    }
+
+    /* what Y does */
+    EQ(vanta_favourite_action(2, 1, 100, 100), VL_FAV_REMOVE);
+    EQ(vanta_favourite_action(-1, 1, 3, 100), VL_FAV_NAME_TAKEN);
+    EQ(vanta_favourite_action(-1, 0, 100, 100), VL_FAV_FULL);
+    EQ(vanta_favourite_action(-1, 0, 99, 100), VL_FAV_ADD);
+
+    /* search results the browser would not show */
+    EQ(vanta_search_hidden("gb/Tuff.gb", 1), 0);
+    EQ(vanta_search_hidden("gb/Imgs/Tuff.png", 1), 1);
+    EQ(vanta_search_hidden("prboom/licence.TXT", 1), 1);
+    EQ(vanta_search_hidden("nes/list.xml", 1), 1);
+    EQ(vanta_search_hidden("pico8/Celeste.p8.png", 1), 0);
+    EQ(vanta_search_hidden("menu/x.bin", 0), 1);
+    EQ(vanta_search_hidden("diablo/diabdat.mpq", 1), 1);
+    EQ(vanta_search_hidden("Duke3D/duke3d.grp", 1), 1);
+    EQ(vanta_search_hidden("diablo/diabdat.mpq", 0), 0);
+    EQ(vanta_search_hidden("ports/Game.sh", 1), 0);
+    EQ(vanta_search_hidden("ports/game/data.bin", 1), 1);
+    EQ(vanta_search_hidden("ports/readme", 1), 1);
+    EQ(vanta_search_hidden("loose.gb", 1), 0);
+    EQ(vanta_art_folder("Imgs"), 1);
+    EQ(vanta_art_folder("IMAGES"), 1);
+    EQ(vanta_art_folder(".res"), 1);
+    EQ(vanta_art_folder("Disc 1"), 0);
+
+    /* stats table */
+    {
+        static VantaStat table[VL_STATS];
+        EQ(vanta_stat(table, "/r/a", 0) == NULL, 1);
+        VantaStat *a = vanta_stat(table, "/r/a", 1);
+        a->times = 3;
+        EQ(vanta_stat(table, "/r/a", 0)->times, 3);
+        EQ(vanta_stat(table, "/r/b", 0) == NULL, 1);
+        char name[32];
+        for (int i = 0; i < VL_STATS; i++) {
+            snprintf(name, sizeof name, "/r/%d", i);
+            vanta_stat(table, name, 1);
+        }
+        EQ(vanta_stat(table, "/r/more", 1) == NULL, 1); /* full */
+        EQ(vanta_stat(table, "/r/a", 0)->times, 3);
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
