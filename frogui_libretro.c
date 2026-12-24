@@ -567,6 +567,8 @@ static int tool_program(const char *path);
 static void kid_change_code(void);
 static void search_keep_games(void);
 static int library_select_down; /* SELECT pressed in the Library */
+static int media_shoulder_down; /* -1 L1, 1 R1: held in the Media Hub */
+static void media_free_thumbs(void);
 static void kid_free_art(void);
 static void kid_open(void);
 static void settings_change_language(int delta);
@@ -583,6 +585,7 @@ static void media_close(void);
 static int media_available(void);
 static void media_tick(void);
 static bool request_standalone_launch(const char *bin_path, const char *rom_path);
+static bool request_game_launch(const char *core_path, const char *rom_path);
 static void save_games_tab_entries(void);
 static long playtime_lookup(const char *path);
 static const char *system_display_name(const char *folder);
@@ -3702,6 +3705,7 @@ static void vanta_activate(void) {
         vanta_home_free();
         library_close();
         media_close();
+        media_free_thumbs();
         vanta_present = -1;
         vanta_missing_notice = false;
         return;
@@ -4780,17 +4784,13 @@ static void render_library(uint16_t *fb) {
 #define VM_ART_DIR    "media/"
 #define VM_PLACE_FILE "/tmp/vanta_media" /* only while a program runs */
 #define VM_SETTLE_MS  150 /* pictures are decoded once the d-pad is still */
-#define VM_THUMB_W    72
-#define VM_THUMB_H    40
 #define VM_VIEW_W     278
 #define VM_VIEW_H     168
 
-/* Decoded pictures: the five visible thumbnails and the panel. */
+/* Panel-size copies of the visible rows' pictures. */
 typedef struct {
-    char thumb_path[VM_ROWS][VM_PATH]; /* what each one shows */
-    char view_path[VM_PATH];
-    uint16_t thumb[VM_ROWS][VM_THUMB_W * VM_THUMB_H];
-    uint16_t view[VM_VIEW_W * VM_VIEW_H];
+    char view_path[VM_ROWS][VM_PATH]; /* what each one shows */
+    uint16_t view[VM_ROWS][VM_VIEW_W * VM_VIEW_H];
 } MediaPictures;
 
 static struct {
@@ -4799,6 +4799,8 @@ static struct {
     VmList list;
     MediaPictures *pictures;
     VmFailed failed; /* kept for the whole session */
+    VmThumbs *thumbs; /* too, until the theme changes */
+    int hold; /* no memory or no file: try again after the next step */
     BadgeImg bg, row[VM_ROWS], kind[3], preview[3], button[3];
     int bg_key;
     long long moved_ms;
@@ -4823,6 +4825,11 @@ static void media_free_art(void) {
     }
     free(media.pictures);
     media.pictures = NULL;
+}
+
+static void media_free_thumbs(void) {
+    free(media.thumbs);
+    media.thumbs = NULL;
 }
 
 /* Checked at every opening. */
@@ -4851,8 +4858,9 @@ static int media_available(void) {
 
 /* Read the current tab (and sub-folder); the list goes back to the top. */
 static void media_load(void) {
-    vm_scan(&media.list, media.tab, SDCARD_BASE, media.folder);
+    vm_scan(&media.list, media.tab, ROMS_PATH, SDCARD_BASE, media.folder);
     media.item = media.first = 0;
+    media.hold = 0;
     media.moved_ms = monotonic_ms();
     media.revision++;
 }
@@ -4867,35 +4875,23 @@ static void media_remember(void) {
 }
 
 static void media_write_place(void) {
-    FILE *f = fopen(VM_PLACE_FILE, "w");
-    if (!f) return;
-    fprintf(f, "%d\n%s\n%s\n", media_place.tab, media_place.folder,
-            media_place.focus);
-    fclose(f);
+    vm_place_save(VM_PLACE_FILE, media_place.tab, media_place.folder,
+                  media_place.focus);
 }
 
 /* Read and remove the file a launch from the Media Hub left behind. */
 static int media_read_place(void) {
-    char line[VM_PATH + 2];
-    FILE *f = fopen(VM_PLACE_FILE, "r");
-    if (!f) return 0;
-    int ok = fgets(line, sizeof line, f) && sscanf(line, "%d", &media_place.tab) == 1;
-    char *out[2] = {media_place.folder, media_place.focus};
-    for (int i = 0; i < 2 && ok; i++) {
-        ok = fgets(line, sizeof line, f) != NULL;
-        if (ok) {
-            line[strcspn(line, "\r\n")] = '\0';
-            snprintf(out[i], VM_PATH, "%s", line);
-        }
-    }
-    fclose(f);
+    int ok = vm_place_load(VM_PLACE_FILE, &media_place.tab, media_place.folder,
+                           media_place.focus);
     unlink(VM_PLACE_FILE);
     return ok;
 }
 
 static void media_enter(void) {
+    if (!media.thumbs) media.thumbs = calloc(1, sizeof *media.thumbs);
     media.pictures = calloc(1, sizeof *media.pictures);
-    if (!media.pictures) {
+    if (!media.thumbs || !media.pictures) {
+        media_free_art();
         ui_toast_show("Not enough memory");
         return;
     }
@@ -4904,13 +4900,14 @@ static void media_enter(void) {
     vanta_home_free(); /* decoded again on return; keeps the peak down */
     media.tab = media_place.tab >= 0 && media_place.tab < VM_TABS ? media_place.tab : VM_MUSIC;
     media.folder[0] = '\0';
-    if (vm_inside(media.tab, SDCARD_BASE, media_place.folder) &&
+    if (vm_inside(media.tab, ROMS_PATH, SDCARD_BASE, media_place.folder) &&
         access(media_place.folder, F_OK) == 0)
         snprintf(media.folder, sizeof media.folder, "%s", media_place.folder);
     media.bg_key = -1;
     media_load();
     int at = vm_find(&media.list, media_place.focus);
     if (at >= 0) media.item = at;
+    media_shoulder_down = 0;
     viewing_media = true;
 }
 
@@ -4927,26 +4924,23 @@ static void media_leave(void) { /* back to the Home, on the same card */
     switch_home_open = 1;
 }
 
-/* FrogUI's own launch for the file. Only for books that FrogUI's folder and
- * file-type tables cannot open (roms/ebooks, Ebook, a PDF beside the EPUBs)
- * is its e-book reader asked for by name. */
+/* FrogUI's own launch for the file. Books name their reader here, because its
+ * folder and file-type tables cannot open all of them (roms/ebooks, Ebook, a
+ * PDF beside the EPUBs, an EPUB without the e-book reader). */
 static bool media_start(const char *path) {
     char dir[VM_PATH];
     snprintf(dir, sizeof dir, "%s", path);
     char *slash = strrchr(dir, '/');
     if (slash) *slash = '\0';
-    if (media.tab == VM_BOOKS && !core_override_lookup(path, dir)) {
-        const char *core = get_core_for_folder(get_console_folder(path));
-        if (!core) core = get_core_for_extension(path);
-        const char *ext = strrchr(path, '.');
-        if (!core || (!strcmp(core, FROGGYREADER_CORE) &&
-                      !(ext && !strcasecmp(ext, ".epub")))) {
-            launch_write_failed = launch_refused = false;
-            return access(EBOOK_BIN, F_OK) == 0 &&
-                   request_standalone_launch(EBOOK_BIN, path);
-        }
+    if (media.tab != VM_BOOKS || core_override_lookup(path, dir))
+        return launch_by_path(path);
+    launch_write_failed = launch_refused = false;
+    switch (vm_book_reader(ROMS_PATH, path, access(EBOOK_BIN, F_OK) == 0,
+                           access(FROGGYREADER_CORE, F_OK) == 0)) {
+    case VM_BOOK_FROGGY: return request_game_launch(FROGGYREADER_CORE, path);
+    case VM_BOOK_EBOOK:  return request_standalone_launch(EBOOK_BIN, path);
+    default:             return false;
     }
-    return launch_by_path(path);
 }
 
 static void media_launch(const char *item) {
@@ -4974,9 +4968,21 @@ static void handle_media_input(void) {
     int key = input_repeat(FROG_BTN_UP) ? VH_UP :
               input_repeat(FROG_BTN_DOWN) ? VH_DOWN : -1;
     bool a = input_was_pressed(FROG_BTN_A), b = input_was_pressed(FROG_BTN_B);
-    bool l = input_was_pressed(FROG_BTN_L1), r = input_was_pressed(FROG_BTN_R1);
-    if (l || r) {
-        int tab = media.tab + (r ? 1 : -1);
+    /* L1/R1 act on release, never with SELECT (that is the screenshot) */
+    if (input_is_pressed(FROG_BTN_SELECT)) {
+        media_shoulder_down = 0;
+    } else {
+        if (input_was_pressed(FROG_BTN_L1)) media_shoulder_down = -1;
+        if (input_was_pressed(FROG_BTN_R1)) media_shoulder_down = 1;
+    }
+    int step = 0;
+    if (media_shoulder_down &&
+        !input_is_pressed(media_shoulder_down < 0 ? FROG_BTN_L1 : FROG_BTN_R1)) {
+        step = media_shoulder_down;
+        media_shoulder_down = 0;
+    }
+    if (step) {
+        int tab = media.tab + step;
         if (tab < 0 || tab >= VM_TABS) return;
         media.tab = tab;
         media.folder[0] = '\0';
@@ -4989,7 +4995,7 @@ static void handle_media_input(void) {
         }
         char child[VM_PATH], up[VM_PATH]; /* up one, onto the one we left */
         snprintf(child, sizeof child, "%s", media.folder);
-        vm_parent(media.tab, SDCARD_BASE, child, up, sizeof up);
+        vm_parent(media.tab, ROMS_PATH, SDCARD_BASE, child, up, sizeof up);
         snprintf(media.folder, sizeof media.folder, "%s", up);
         media_load();
         int at = vm_find(&media.list, child);
@@ -5008,6 +5014,7 @@ static void handle_media_input(void) {
         if (next == media.item) return;
         media.item = next;
         media.moved_ms = monotonic_ms();
+        media.hold = 0;
         media.revision++;
         ui_menu_tick();
     } else {
@@ -5022,63 +5029,69 @@ static void media_tick(void) {
         media.revision++;
 }
 
-/* Read one picture into its thumbnail and, for the focused one, the panel. A
- * picture that is too large or unreadable is remembered and left alone. */
+/* One decode makes both the thumbnail and the panel copy; the full picture is
+ * freed at once. What is too large or not a picture is remembered. */
 static void media_decode(int index) {
     const char *path = media.list.items[index].path;
     MediaPictures *p = media.pictures;
-    int w = 0, h = 0, channels = 0;
-    struct stat st;
-    if (stat(path, &st) != 0 || st.st_size > VM_MAX_BYTES ||
-        !stbi_info(path, &w, &h, &channels) || w < 1 || h < 1 ||
-        w > VM_MAX_SIDE || h > VM_MAX_SIDE || stbi_is_16_bit(path)) {
-        vm_add_failed(&media.failed, path);
+    int w, h, sw = 0, sh = 0, channels = 0, x, y, cw, ch;
+    int check = vm_picture_check(path, &w, &h); /* before decoding anything */
+    if (check == VM_PIC_LATER) {
+        media.hold = 1;
+        return;
+    }
+    if (check == VM_PIC_OK && /* the decoder must see the same picture */
+        (!stbi_info(path, &sw, &sh, &channels) || abs(sw) != w || abs(sh) != h))
+        check = VM_PIC_BAD;
+    if (check != VM_PIC_OK) {
+        vm_add_failed(&media.failed, path, check);
         return;
     }
     int want = channels == 2 || channels == 4 ? 4 : 3;
-    int sw = 0, sh = 0, x, y, cw, ch;
     unsigned char *src = stbi_load(path, &sw, &sh, &channels, want);
-    if (!src || sw < 1 || sh < 1 || sw > VM_MAX_SIDE || sh > VM_MAX_SIDE) {
-        if (src) stbi_image_free(src);
-        vm_add_failed(&media.failed, path);
+    if (!src) {
+        if (vm_error_is_permanent(stbi_failure_reason()))
+            vm_add_failed(&media.failed, path, VM_PIC_BAD);
+        else
+            media.hold = 1;
         return;
     }
     int slot = index % VM_ROWS;
     vm_crop(sw, sh, VM_THUMB_W, VM_THUMB_H, &x, &y, &cw, &ch);
-    vm_scale(src, want, sw, x, y, cw, ch, p->thumb[slot], VM_THUMB_W,
-             VM_THUMB_W, VM_THUMB_H, 0x0d1220);
-    snprintf(p->thumb_path[slot], VM_PATH, "%s", path);
-    if (index == media.item) {
-        for (int i = 0; i < VM_VIEW_W * VM_VIEW_H; i++)
-            p->view[i] = BADGES_565(0x0d, 0x12, 0x20); /* the letterbox */
-        vm_fit(sw, sh, VM_VIEW_W, VM_VIEW_H, &cw, &ch);
-        vm_scale(src, want, sw, 0, 0, sw, sh,
-                 p->view + (VM_VIEW_H - ch) / 2 * VM_VIEW_W + (VM_VIEW_W - cw) / 2,
-                 VM_VIEW_W, cw, ch, 0x0d1220);
-        snprintf(p->view_path, VM_PATH, "%s", path);
-    }
+    vm_scale(src, want, sw, x, y, cw, ch, vm_thumb_put(media.thumbs, path),
+             VM_THUMB_W, VM_THUMB_W, VM_THUMB_H, 0x0d1220);
+    for (int i = 0; i < VM_VIEW_W * VM_VIEW_H; i++)
+        p->view[slot][i] = BADGES_565(0x0d, 0x12, 0x20); /* the letterbox */
+    vm_fit(sw, sh, VM_VIEW_W, VM_VIEW_H, &cw, &ch);
+    vm_scale(src, want, sw, 0, 0, sw, sh,
+             p->view[slot] + (VM_VIEW_H - ch) / 2 * VM_VIEW_W + (VM_VIEW_W - cw) / 2,
+             VM_VIEW_W, cw, ch, 0x0d1220);
+    snprintf(p->view_path[slot], VM_PATH, "%s", path);
     stbi_image_free(src);
 }
 
-/* A picture still to be read: not yet in its place, and not given up on. */
-static int media_wants(int index, const char *shown) {
+/* A picture still to be read: its thumbnail is missing, or it has the focus and
+ * no panel copy, and it was not given up on. */
+static int media_wants(int index) {
     const VmItem *item = &media.list.items[index];
-    return !item->is_dir && strcmp(shown, item->path) &&
-           !vm_has_failed(&media.failed, item->path);
+    if (item->is_dir || vm_has_failed(&media.failed, item->path)) return 0;
+    return !vm_thumb_get(media.thumbs, item->path) ||
+           (index == media.item &&
+            strcmp(media.pictures->view_path[index % VM_ROWS], item->path));
 }
 
 /* At most one picture a frame, the focused one first. */
 static void media_pictures(void) {
     media.art_pending = 0;
-    if (media.tab != VM_GALLERY) return;
+    if (media.tab != VM_GALLERY || media.hold) return;
     int rested = monotonic_ms() - media.moved_ms >= VM_SETTLE_MS;
     int next = -1, pending = 0;
-    if (media_wants(media.item, media.pictures->view_path)) {
+    if (media_wants(media.item)) {
         next = media.item;
         pending++;
     }
     for (int i = media.first; i < media.first + VM_ROWS && i < media.list.count; i++)
-        if (i != next && media_wants(i, media.pictures->thumb_path[i % VM_ROWS])) {
+        if (i != next && media_wants(i)) {
             if (next < 0) next = i;
             pending++;
         }
@@ -5086,7 +5099,7 @@ static void media_pictures(void) {
         media_decode(next);
         pending--;
     }
-    media.art_pending = pending > 0;
+    media.art_pending = pending > 0 && !media.hold;
 }
 
 static void media_image(uint16_t *fb, BadgeImg *img, const char *name, int x,
@@ -5110,10 +5123,12 @@ static void media_thumb(uint16_t *fb, int index, int x, int y) {
     int kind = media.tab == VM_BOOKS ? 2 : media.tab;
     if (media.tab != VM_GALLERY) {
         media_image(fb, &media.kind[kind], names[kind], x, y, VM_THUMB_W, VM_THUMB_H);
-    } else if (!item->is_dir &&
-               !strcmp(media.pictures->thumb_path[index % VM_ROWS], item->path)) {
-        media_rounded(fb, media.pictures->thumb[index % VM_ROWS], x, y,
-                      VM_THUMB_W, VM_THUMB_H, 5);
+        return;
+    }
+    const uint16_t *thumb = item->is_dir ? NULL
+                          : vm_thumb_get(media.thumbs, item->path);
+    if (thumb) {
+        media_rounded(fb, thumb, x, y, VM_THUMB_W, VM_THUMB_H, 5);
     } else {
         render_rounded_rect(fb, x, y, VM_THUMB_W, VM_THUMB_H, 5,
                             BADGES_565(0x24, 0x2d, 0x40));
@@ -5139,20 +5154,26 @@ static void media_panel(uint16_t *fb) {
         int kind = media.tab == VM_BOOKS ? 2 : media.tab;
         media_image(fb, &media.preview[kind], previews[kind], 334, 124,
                     VM_VIEW_W, VM_VIEW_H);
-    } else if (!item->is_dir && !strcmp(media.pictures->view_path, item->path)) {
-        media_rounded(fb, media.pictures->view, 334, 124, VM_VIEW_W, VM_VIEW_H, 8);
+    } else if (!item->is_dir &&
+               !strcmp(media.pictures->view_path[media.item % VM_ROWS], item->path)) {
+        media_rounded(fb, media.pictures->view[media.item % VM_ROWS], 334, 124,
+                      VM_VIEW_W, VM_VIEW_H, 8);
     } else {
         render_rounded_rect(fb, 334, 124, VM_VIEW_W, VM_VIEW_H, 8,
                             BADGES_565(0x0d, 0x12, 0x20));
-        if (item->is_dir || vm_has_failed(&media.failed, item->path))
-            badges_text(fb, item->is_dir ? "Folder" : "No preview", 473, 208, 16,
-                        200, 1, BADGES_MUTED);
+        int why = item->is_dir ? 0 : vm_has_failed(&media.failed, item->path);
+        if (item->is_dir || why)
+            badges_text(fb, item->is_dir ? "Folder" :
+                        why == VM_PIC_TOO_BIG ? "Too big to preview" : "No preview",
+                        473, 208, 16, 200, 1, BADGES_MUTED);
     }
 
     vanta_title(item->path, item->is_dir, title, sizeof title);
     library_text(fb, title, 336, 316, 20, 274, 0, BADGES_TEXT);
 
-    snprintf(folder, sizeof folder, "%s", item->path + strlen(SDCARD_BASE) + 1);
+    size_t card = strlen(SDCARD_BASE "/"); /* shown from the card's root */
+    snprintf(folder, sizeof folder, "%s", strncmp(item->path, SDCARD_BASE "/", card)
+             ? item->path : item->path + card);
     char *slash = strrchr(folder, '/');
     if (slash) *slash = '\0';
     vm_extension(item->path, ext, sizeof ext);
@@ -5321,6 +5342,8 @@ static void kid_close(void) {
 /* FrogUI's full Settings, with "Apps & tools" on top, until the Home. */
 static void kid_unlock(void) {
     viewing_kid = false;
+    library_close();
+    media_close();
     badges_close();
     kid.changing = 0;
     kid_free_art();
@@ -8262,6 +8285,7 @@ static void handle_input(void) {
         screenshot_chord_down = true;
         select_pending = false;
         library_select_down = false;
+        media_shoulder_down = 0;
         l1_tab_pending = false;
         return;
     }
@@ -9239,17 +9263,24 @@ void retro_init(void) {
     badges_check(&badges_data);
     vanta_focus_load();
     viewing_kid = parent_unlocked = false;
-    if (language_restart && vanta_kid()) { /* back to the kids' Language row */
+    bool to_kid = language_restart && vanta_kid();
+    if (to_kid) { /* back to the kids' Language row */
         kid_open();
         kid.cat = KID_LANGUAGE;
         kid.in_rows = 1;
     }
-    if (library_read_place() && switch_home_open && switch_home_vanta() &&
-        !port_migration_active && library_available())
-        library_enter();
-    if (media_read_place() && switch_home_open && switch_home_vanta() &&
-        !port_migration_active && media_available())
-        media_enter();
+    if (library_read_place()) { /* B in the kids' Settings reopens it */
+        if (to_kid) kid.from = KID_FROM_LIBRARY;
+        else if (switch_home_open && switch_home_vanta() &&
+                 !port_migration_active && library_available())
+            library_enter();
+    }
+    if (media_read_place()) {
+        if (to_kid) kid.from = KID_FROM_MEDIA;
+        else if (switch_home_open && switch_home_vanta() &&
+                 !port_migration_active && media_available())
+            media_enter();
+    }
     dbg("retro_init complete");
 }
 
@@ -9284,6 +9315,7 @@ void retro_deinit(void) {
     vanta_home_free();
     library_close();
     media_close();
+    media_free_thumbs();
     kid_free_art();
     free(entries);     entries = NULL;
     entry_count = entry_capacity = 0;
