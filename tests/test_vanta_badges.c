@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int checks, failures;
@@ -32,8 +33,131 @@ static void count_session(const char *path, void *context) {
 
 static VantaBadges run(int favourites) {
     VantaBadges b;
-    vanta_compute(S, V, favourites, &b);
+    VantaSources src = {S, V, NULL, NULL, NULL, favourites, 0};
+    vanta_compute(&src, &b);
     return b;
+}
+
+static unsigned update(const char *sessions, const char *visits,
+                       const char *saved, int favourites, VantaBadges *out) {
+    VantaSources src = {sessions, visits, NULL, NULL, NULL, favourites, 0};
+    return vanta_update(&src, saved, out);
+}
+
+/* Round 3: the six extra badges and the reset marker. */
+static void extra(void) {
+    char M[128], P[128], R[128], game[160], line[400], shot[5][176];
+    VantaBadges b;
+    snprintf(M, sizeof M, "%s/media", dir);
+    snprintf(P, sizeof P, "%s/shots", dir);
+    snprintf(R, sizeof R, "%s/marker", dir);
+    snprintf(game, sizeof game, "%s/here.gb", dir);
+    mkdir(P, 0755);
+    text(game, "x");
+    VantaSources src = {S, V, M, P, R, 0, 0};
+
+    /* Console Hopper: a visit needs three consoles */
+    text(S, "0\t60\t/r/roms/gb/a\n0\t60\t/r/roms/nes/b\n0\t60\t/r/roms/GB/c\n"
+            "0\t60\t/r/roms/gb/a\n0\t60\t/r/roms/nes/b\n0\t60\t/r/roms/md/c\n");
+    text(V, "boot\t0\nboot\t3\n");
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_HOPPER], 1); EQ(b.level[VB_HOPPER], 1);
+    EQ(b.value[VB_COMPLETIONIST], 0); /* games not counted yet */
+
+    /* Books and videos: one per launch, junk ignored */
+    text(M, "book\t/r/a.pdf\r\nvideo\t/r/v.mp4\nmusic\t/r/s.mp3\njunk\n"
+            "book\t/r/a.pdf\nbook\t/r/b.epub\nvideo\n");
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_BOOKWORM], 3); EQ(b.level[VB_BOOKWORM], 2);
+    EQ(b.value[VB_MOVIE], 1); EQ(b.level[VB_MOVIE], 1);
+
+    /* Photographer: .bmp and .png files only */
+    const char *names[5] = {"a.bmp", "b.PNG", "c.png", "d.txt", ".e.png"};
+    for (int i = 0; i < 5; i++) {
+        snprintf(shot[i], sizeof shot[i], "%s/%s", P, names[i]);
+        text(shot[i], "x");
+    }
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_PHOTO], 3); EQ(b.level[VB_PHOTO], 1);
+
+    /* Completionist: played games that are still there, of all on the card */
+    snprintf(line, sizeof line, "0\t60\t%s\n0\t60\t%s\n0\t60\t/r/roms/gb/gone\n",
+             game, game);
+    text(S, line);
+    src.total_games = 4;
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_COMPLETIONIST], 25); EQ(b.level[VB_COMPLETIONIST], 3);
+    src.total_games = 1;
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_COMPLETIONIST], 100); EQ(b.level[VB_COMPLETIONIST], 10);
+
+    /* Badge Hunter: the sum of the other badges' levels */
+    long sum = 0;
+    for (int i = 0; i < VB_COUNT; i++) if (i != VB_HUNTER) sum += b.level[i];
+    EQ(b.value[VB_HUNTER], sum);
+    EQ(b.level[VB_HUNTER], vanta_level_for(VB_HUNTER, sum));
+
+    /* ... including levels that were earned before and are only saved now */
+    unlink(L);
+    src.favourites = 30;
+    unsigned g = vanta_update(&src, L, &b);
+    EQ((g >> VB_HUNTER) & 1, 1);
+    long kept = b.value[VB_HUNTER];
+    src.favourites = 0;
+    vanta_update(&src, L, &b);
+    EQ(b.level[VB_CURATOR], 10);
+    EQ(b.value[VB_HUNTER], kept);
+
+    /* reset: levels cleared, logs kept, counting starts from here */
+    src.favourites = 2;
+    EQ(vanta_reset(&src, L), 0);
+    int saved[VB_COUNT];
+    vanta_load_saved(L, saved);
+    for (int i = 0; i < VB_COUNT; i++) EQ(saved[i], 0);
+    g = vanta_update(&src, L, &b);
+    EQ(g, 0);
+    for (int i = 0; i < VB_COUNT; i++) { EQ(b.value[i], 0); EQ(b.level[i], 0); }
+    EQ(access(S, F_OK), 0); EQ(access(M, F_OK), 0);
+
+    /* only what comes after the marker counts */
+    FILE *f = fopen(S, "a");
+    fputs("0\t60\t/r/roms/md/new\n", f);
+    fclose(f);
+    f = fopen(M, "a");
+    fputs("video\t/r/w.mp4\n", f);
+    fclose(f);
+    text(shot[3], "x");
+    snprintf(shot[3], sizeof shot[3], "%s/f.bmp", P);
+    text(shot[3], "x");
+    text(V, "boot\t0\nboot\t3\n");
+    src.favourites = 3;
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_QUICK_DRAW], 1);
+    EQ(b.value[VB_COLLECTOR], 1);
+    EQ(b.value[VB_REGULAR], 1);
+    EQ(b.value[VB_BOOKWORM], 0);
+    EQ(b.value[VB_MOVIE], 1);
+    EQ(b.value[VB_PHOTO], 1);
+    EQ(b.value[VB_CURATOR], 1);
+
+    /* a log deleted after the reset is new from its first line */
+    text(S, "0\t60\t/r/roms/gb/z\n");
+    text(M, "book\t/r/c.pdf\n");
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_QUICK_DRAW], 1);
+    EQ(b.value[VB_BOOKWORM], 1);
+
+    /* a damaged marker counts everything; no folder for it: reset fails */
+    text(R, "junk\nsessions x\n");
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_CURATOR], 3);
+    src.marker = "/no/such/dir/marker";
+    EQ(vanta_reset(&src, L), -1);
+
+    for (int i = 0; i < 5; i++) unlink(shot[i]);
+    snprintf(line, sizeof line, "%s/d.txt", P);
+    unlink(line);
+    unlink(game); unlink(M); unlink(R); rmdir(P);
 }
 
 int main(void) {
@@ -217,16 +341,16 @@ int main(void) {
     /* saved levels: gains reported once, and never go down */
     text(S, "0\t60\t/mnt/sdcard/roms/gb/a.gb\n");
     text(V, "boot\t0\n");
-    unsigned g = vanta_update(S, V, L, 0, &b);
+    unsigned g = update(S, V, L, 0, &b);
     EQ(g, (1u << VB_COLLECTOR) | (1u << VB_REGULAR) | (1u << VB_EXPLORER));
-    g = vanta_update(S, V, L, 0, &b);
+    g = update(S, V, L, 0, &b);
     EQ(g, 0);
     unlink(S); unlink(V);
-    g = vanta_update(S, V, L, 2, &b);
-    EQ(g, 1u << VB_CURATOR);
+    g = update(S, V, L, 2, &b);
+    EQ(g, (1u << VB_CURATOR) | (1u << VB_HUNTER)); /* 5 levels in all */
     EQ(b.level[VB_COLLECTOR], 1);
     EQ(b.value[VB_COLLECTOR], 0);
-    g = vanta_update(S, V, L, 0, &b);
+    g = update(S, V, L, 0, &b);
     EQ(b.level[VB_CURATOR], 2);
 
     /* every counted session is reported once */
@@ -261,15 +385,17 @@ int main(void) {
     /* a failed save: the same gain is announced once per run */
     unlink(L);
     text(S, "0\t60\t/mnt/sdcard/roms/gb/a.gb\n");
-    g = vanta_update(S, V, "/no/such/dir/levels", 0, &b);
+    g = update(S, V, "/no/such/dir/levels", 0, &b);
     EQ(g, (1u << VB_COLLECTOR) | (1u << VB_EXPLORER));
-    g = vanta_update(S, V, "/no/such/dir/levels", 0, &b);
+    g = update(S, V, "/no/such/dir/levels", 0, &b);
     EQ(g, 0);
     EQ(b.level[VB_COLLECTOR], 1);
-    g = vanta_update(S, V, L, 0, &b); /* card writable again: saved, not re-announced */
+    g = update(S, V, L, 0, &b); /* card writable again: saved, not re-announced */
     EQ(g, 0);
     vanta_load_saved(L, saved);
     EQ(saved[VB_COLLECTOR], 1);
+
+    extra();
 
     unlink(S); unlink(V); unlink(L); rmdir(dir);
     printf("%d checks, %d failures\n", checks, failures);

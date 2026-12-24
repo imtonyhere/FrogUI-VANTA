@@ -2,8 +2,12 @@
  *
  * Sources: picoarch's play_sessions.txt ("start<TAB>seconds<TAB>path" per
  * line), vanta_visits.txt ("boot<TAB>N" per power-on, N = number of session
- * lines at that moment) and the favourites count. The console has no real
- * clock, so start times are never used.
+ * lines at that moment), the favourites count, the Media Hub's log and the
+ * screenshots folder. The console has no real clock, so start times are never
+ * used.
+ *
+ * After a reset the marker file holds how many lines of each log, favourites
+ * and screenshots there were; only what came later counts.
  *
  * Damaged lines and non-game paths (console programs, the e-book reader) are
  * ignored for every count.
@@ -11,6 +15,7 @@
  * Everything is streamed; memory use is fixed whatever the file sizes. */
 #include "vanta_badges.h"
 
+#include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,17 +33,22 @@
 
 static const char *const names[VB_COUNT] = {
     "Collector", "Marathon", "Regular", "Explorer", "Hat Trick",
-    "Curator", "Comeback", "Quick Draw", "Champion"
+    "Curator", "Comeback", "Quick Draw", "Champion",
+    "Completionist", "Console Hopper", "Bookworm", "Movie Night",
+    "Photographer", "Badge Hunter"
 };
 static const char *const counts[VB_COUNT] = {
     "Try different games", "Total time played", "Power-ons where you played",
     "Play on different consoles", "Visits with 3+ different games",
     "Games in Favourites", "Went back to a game you played", "Games started",
-    "Hours on one single game"
+    "Hours on one single game", "Games on the card you tried",
+    "Power-ons with 3+ consoles", "Books opened", "Videos watched",
+    "Screenshots taken", "Badge levels earned"
 };
 static const char *const units[VB_COUNT] = {
     "games", "hours", "visits", "consoles", "visits",
-    "favourites", "times", "starts", "hours"
+    "favourites", "times", "starts", "hours",
+    "percent", "visits", "books", "videos", "shots", "levels"
 };
 static const int goals[VB_COUNT][VB_LEVELS] = {
     {1, 3, 5, 10, 15, 20, 30, 40, 60, 100},
@@ -49,7 +59,13 @@ static const int goals[VB_COUNT][VB_LEVELS] = {
     {1, 2, 3, 5, 8, 10, 15, 20, 25, 30},
     {5, 10, 20, 35, 50, 75, 100, 150, 200, 300},
     {5, 10, 25, 50, 75, 100, 150, 200, 300, 500},
-    {1, 2, 3, 5, 8, 10, 15, 20, 30, 50}
+    {1, 2, 3, 5, 8, 10, 15, 20, 30, 50},
+    {5, 10, 20, 30, 40, 50, 60, 75, 90, 100},
+    {1, 2, 3, 5, 8, 12, 16, 24, 32, 50},
+    {1, 3, 5, 10, 15, 25, 40, 60, 80, 100},
+    {1, 3, 5, 10, 15, 25, 40, 60, 80, 100},
+    {1, 5, 10, 25, 50, 75, 100, 150, 200, 300},
+    {5, 10, 20, 30, 45, 60, 80, 100, 120, 140}
 };
 
 const char *vanta_name(int b) { return names[b]; }
@@ -182,20 +198,105 @@ static long load_visits(const char *path, long *marks) {
 }
 
 typedef struct {
-    int sessions, distinct;
-    uint64_t games[3];
+    int sessions, distinct, consoles;
+    uint64_t games[3], folders[3];
 } Visit;
 
 static void visit_close(Visit *v, VantaBadges *out) {
     if (v->sessions) out->value[VB_REGULAR]++;
     if (v->distinct >= 3) out->value[VB_HAT_TRICK]++;
+    if (v->consoles >= 3) out->value[VB_HOPPER]++;
     memset(v, 0, sizeof *v);
 }
 
-void vanta_compute(const char *sessions_path, const char *visits_path,
-                   int favourites, VantaBadges *out) {
+typedef struct { long sessions, media, favourites, screenshots; } Marker;
+
+static Marker load_marker(const char *path) {
+    Marker m = {0, 0, 0, 0};
+    FILE *f = path ? fopen(path, "r") : NULL;
+    if (!f) return m;
+    char line[64];
+    int bad;
+    while (read_line(f, line, sizeof line, &bad)) {
+        char *space = bad ? NULL : strchr(line, ' ');
+        if (!space) continue;
+        *space = '\0';
+        long v = parse_number(space + 1, '\0', NULL);
+        if (v < 0) continue;
+        if (!strcmp(line, "sessions")) m.sessions = v;
+        else if (!strcmp(line, "media")) m.media = v;
+        else if (!strcmp(line, "favourites")) m.favourites = v;
+        else if (!strcmp(line, "screenshots")) m.screenshots = v;
+    }
+    fclose(f);
+    return m;
+}
+
+static long count_lines(const char *path) {
+    FILE *f = path ? fopen(path, "r") : NULL;
+    if (!f) return 0;
+    char line[LINE_CAP];
+    int bad;
+    long n = 0;
+    while (read_line(f, line, sizeof line, &bad)) n++;
+    fclose(f);
+    return n;
+}
+
+static long count_screenshots(const char *folder) {
+    DIR *dir = folder ? opendir(folder) : NULL;
+    if (!dir) return 0;
+    long n = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *dot = strrchr(entry->d_name, '.');
+        if (entry->d_name[0] != '.' && dot &&
+            (!strcasecmp(dot, ".bmp") || !strcasecmp(dot, ".png")))
+            n++;
+    }
+    closedir(dir);
+    return n;
+}
+
+/* Books and videos opened after the first `skip` lines. A log shorter than
+ * that was deleted or cut since the reset, so all of it is new. */
+static void count_media(const char *path, long skip, VantaBadges *out) {
+    if (skip && count_lines(path) < skip) skip = 0;
+    FILE *f = path ? fopen(path, "r") : NULL;
+    if (!f) return;
+    char line[LINE_CAP];
+    int bad;
+    while (read_line(f, line, sizeof line, &bad)) {
+        if (skip > 0) { skip--; continue; }
+        if (bad) continue;
+        if (!strncmp(line, "book\t/", 6)) out->value[VB_BOOKWORM]++;
+        else if (!strncmp(line, "video\t/", 7)) out->value[VB_MOVIE]++;
+    }
+    fclose(f);
+}
+
+static long beyond(long now, long then) { return now > then ? now - then : 0; }
+
+/* Badge Hunter is earned from the other badges' levels. */
+static void hunter(VantaBadges *out) {
+    long sum = 0;
+    for (int b = 0; b < VB_COUNT; b++)
+        if (b != VB_HUNTER) sum += out->level[b];
+    out->value[VB_HUNTER] = sum;
+    out->level[VB_HUNTER] = vanta_level_for(VB_HUNTER, sum);
+}
+
+void vanta_compute(const VantaSources *src, VantaBadges *out) {
     memset(out, 0, sizeof *out);
-    out->value[VB_CURATOR] = favourites > 0 ? favourites : 0;
+    Marker from = load_marker(src->marker);
+    const char *sessions_path = src->sessions, *visits_path = src->visits;
+    out->value[VB_CURATOR] = beyond(src->favourites, from.favourites);
+    out->value[VB_PHOTO] = beyond(count_screenshots(src->screenshots),
+                                  from.screenshots);
+    count_media(src->media, from.media, out);
+    if (from.sessions && count_lines(sessions_path) < from.sessions)
+        from.sessions = 0;
+    long present = 0;
 
     Game *table = calloc(GAME_SLOTS, sizeof *table);
     long *marks = malloc(VISIT_CAP * sizeof *marks);
@@ -216,7 +317,7 @@ void vanta_compute(const char *sessions_path, const char *visits_path,
                 in_visit = 1;
                 next++;
             }
-            if (bad) continue;
+            if (bad || index < from.sessions) continue;
             long seconds;
             const char *path = parse_session(line, &seconds);
             if (!path) continue;
@@ -224,6 +325,8 @@ void vanta_compute(const char *sessions_path, const char *visits_path,
             uint64_t hash = hash_bytes(path, strlen(path), 0);
             int is_new;
             Game *game = game_find(table, &used, hash, &is_new);
+            if (game && is_new && src->total_games > 0 && access(path, F_OK) == 0)
+                present++;
             if (game) {
                 game->seconds += seconds;
                 if (game->seconds > best) best = game->seconds;
@@ -241,6 +344,12 @@ void vanta_compute(const char *sessions_path, const char *visits_path,
                 while (i < folder_count && folders[i] != fh) i++;
                 if (i == folder_count && folder_count < FOLDER_CAP)
                     folders[folder_count++] = fh;
+                if (in_visit) {
+                    int k = 0;
+                    while (k < visit.consoles && visit.folders[k] != fh) k++;
+                    if (k == visit.consoles && visit.consoles < 3)
+                        visit.folders[visit.consoles++] = fh;
+                }
             }
 
             if (in_visit) {
@@ -261,8 +370,13 @@ void vanta_compute(const char *sessions_path, const char *visits_path,
     free(table);
     free(marks);
 
+    if (src->total_games > 0) {
+        long percent = present * 100 / src->total_games;
+        out->value[VB_COMPLETIONIST] = percent > 100 ? 100 : percent;
+    }
     for (int b = 0; b < VB_COUNT; b++)
         out->level[b] = vanta_level_for(b, out->value[b]);
+    hunter(out);
 }
 
 void vanta_each_session(const char *sessions_path,
@@ -314,16 +428,41 @@ int vanta_save(const char *path, const int levels[VB_COUNT]) {
     return -1;
 }
 
-unsigned vanta_update(const char *sessions_path, const char *visits_path,
-                      const char *saved_path, int favourites, VantaBadges *out) {
-    /* Levels that could not be written, so they are not announced again. */
-    static int unsaved[VB_COUNT];
+/* Levels that could not be written, so they are not announced again. */
+static int unsaved[VB_COUNT];
+
+int vanta_reset(const VantaSources *src, const char *saved_path) {
+    char tmp[512];
+    if (!src->marker ||
+        snprintf(tmp, sizeof tmp, "%s.tmp", src->marker) >= (int)sizeof tmp)
+        return -1;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    int ok = fprintf(f, "sessions %ld\nmedia %ld\nfavourites %d\nscreenshots %ld\n",
+                     count_lines(src->sessions), count_lines(src->media),
+                     src->favourites > 0 ? src->favourites : 0,
+                     count_screenshots(src->screenshots)) > 0;
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, src->marker) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    memset(unsaved, 0, sizeof unsaved);
+    int zero[VB_COUNT] = {0};
+    return vanta_save(saved_path, zero);
+}
+
+unsigned vanta_update(const VantaSources *src, const char *saved_path,
+                      VantaBadges *out) {
     int saved[VB_COUNT];
     unsigned gained = 0;
     int rose = 0;
-    vanta_compute(sessions_path, visits_path, favourites, out);
+    vanta_compute(src, out);
     vanta_load_saved(saved_path, saved);
     for (int b = 0; b < VB_COUNT; b++) {
+        /* Badge Hunter comes last: it counts the kept levels of the others. */
+        if (b == VB_HUNTER) hunter(out);
         int known = saved[b] > unsaved[b] ? saved[b] : unsaved[b];
         if (out->level[b] > known) gained |= 1u << b;
         else out->level[b] = known;
