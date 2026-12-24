@@ -185,6 +185,7 @@ static void apply_muos_line(const char *section, const char *key, const char *va
         current.home_layout = strcmp(value, "switch") == 0 ? RENDER_HOME_SWITCH :
                               strcmp(value, "catos") == 0 ? RENDER_HOME_CATOS :
                               strcmp(value, "vertical") == 0 ? RENDER_HOME_VERTICAL :
+                              strcmp(value, "vanta") == 0 ? RENDER_HOME_VANTA :
                               RENDER_HOME_DEFAULT;
         return;
     }

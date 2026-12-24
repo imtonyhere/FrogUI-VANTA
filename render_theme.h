@@ -30,7 +30,8 @@ typedef enum {
     RENDER_HOME_DEFAULT,
     RENDER_HOME_SWITCH,
     RENDER_HOME_CATOS,
-    RENDER_HOME_VERTICAL
+    RENDER_HOME_VERTICAL,
+    RENDER_HOME_VANTA
 } RenderHomeLayout;
 
 typedef enum {
