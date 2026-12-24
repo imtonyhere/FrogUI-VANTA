@@ -1,6 +1,7 @@
 /* VANTA Parent Zone lock. */
 #include "vanta_parent.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -57,10 +58,10 @@ void vp_format(const VantaSecret *s, char line[VP_LINE]) {
 int vp_load(const char *path, VantaSecret *secret) {
     char line[VP_LINE];
     FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    if (!f) return errno == ENOENT ? VP_STORE_ABSENT : VP_STORE_DAMAGED;
     int ok = fgets(line, sizeof line, f) && vp_parse(line, secret);
     fclose(f);
-    return ok;
+    return ok ? VP_STORE_OK : VP_STORE_DAMAGED;
 }
 
 int vp_save(const char *path, const VantaSecret *secret) {
@@ -76,13 +77,58 @@ int vp_save(const char *path, const VantaSecret *secret) {
     return -1;
 }
 
-void vp_open(VantaEntry *e, int have_secret, int b_held) {
-    e->mode = have_secret ? VP_ENTER : VP_CREATE;
+int vp_load_pair(const char *path, const char *backup, VantaSecret secrets[2],
+                 int *count) {
+    VantaSecret main_code, copy;
+    int first = vp_load(path, &main_code), second = vp_load(backup, &copy);
+    *count = 0;
+    if (first == VP_STORE_OK) secrets[(*count)++] = main_code;
+    if (second == VP_STORE_OK) secrets[(*count)++] = copy;
+    if (first != VP_STORE_OK && second == VP_STORE_OK) vp_save(path, &copy);
+    if (first == VP_STORE_OK && second == VP_STORE_ABSENT)
+        vp_save(backup, &main_code);
+    if (*count) return VP_STORE_OK;
+    return first == VP_STORE_ABSENT && second == VP_STORE_ABSENT
+               ? VP_STORE_ABSENT : VP_STORE_DAMAGED;
+}
+
+int vp_save_pair(const char *path, const char *backup, const VantaSecret *secret) {
+    if (vp_save(path, secret) != 0) return -1;
+    if (vp_save(backup, secret) != 0) unlink(backup);
+    return 0;
+}
+
+void vp_state_save(const char *path, const VantaEntry *e) {
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%d %lld\n", e->failures, e->locked_until);
+    fclose(f);
+}
+
+void vp_state_load(const char *path, VantaEntry *e, long long now) {
+    int failures;
+    long long until;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (fscanf(f, "%d %lld", &failures, &until) == 2 && failures >= 0 &&
+        failures < VP_LOCK_AFTER) {
+        if (until > now + VP_WRONG_MS + VP_LOCK_MS)
+            until = now + VP_WRONG_MS + VP_LOCK_MS;
+        e->failures = failures;
+        e->locked_until = until;
+    }
+    fclose(f);
+}
+
+void vp_open(VantaEntry *e, int store, int b_held) {
+    e->mode = store == VP_STORE_OK ? VP_ENTER :
+              store == VP_STORE_ABSENT ? VP_CREATE : VP_DAMAGED;
     e->count = 0;
     e->red_until = 0;
     e->mismatch = 0;
     e->b_since = 0;
     e->b_ignore = b_held;
+    e->b_dot = 0;
 }
 
 void vp_tick(VantaEntry *e, long long now) {
@@ -93,13 +139,18 @@ void vp_tick(VantaEntry *e, long long now) {
     }
 }
 
-int vp_press(VantaEntry *e, int button, const VantaSecret *secret, long long now) {
+/* Add a dot, if the screen is taking any. */
+static int add(VantaEntry *e, int button, long long now) {
     vp_tick(e, now);
-    if (e->red_until || now < e->locked_until) return VP_NONE;
-    if (button < 0 || button >= VP_BUTTONS || e->count >= VP_LENGTH) return VP_NONE;
+    if (e->mode == VP_DAMAGED || e->red_until || now < e->locked_until) return 0;
+    if (button < 0 || button >= VP_BUTTONS || e->count >= VP_LENGTH) return 0;
     e->code[e->count++] = (uint8_t)button;
-    if (e->count < VP_LENGTH) return VP_NONE;
+    return 1;
+}
 
+/* All six dots are in. */
+static int check(VantaEntry *e, const VantaSecret *secrets, int count,
+                 long long now) {
     if (e->mode == VP_CREATE) {
         memcpy(e->first, e->code, VP_LENGTH);
         e->mode = VP_CONFIRM;
@@ -113,10 +164,11 @@ int vp_press(VantaEntry *e, int button, const VantaSecret *secret, long long now
         e->red_until = now + VP_WRONG_MS;
         return VP_MISMATCH;
     }
-    if (vp_hash(secret->salt, e->code) == secret->hash) {
-        e->failures = 0;
-        return VP_UNLOCKED;
-    }
+    for (int i = 0; i < count; i++)
+        if (vp_hash(secrets[i].salt, e->code) == secrets[i].hash) {
+            e->failures = 0;
+            return VP_UNLOCKED;
+        }
     e->red_until = now + VP_WRONG_MS;
     if (++e->failures >= VP_LOCK_AFTER) {
         e->failures = 0;
@@ -125,17 +177,32 @@ int vp_press(VantaEntry *e, int button, const VantaSecret *secret, long long now
     return VP_WRONG;
 }
 
-int vp_b(VantaEntry *e, int held, long long now) {
+int vp_press(VantaEntry *e, int button, const VantaSecret *secrets, int count,
+             long long now) {
+    if (!add(e, button, now) || e->count < VP_LENGTH) return VP_NONE;
+    e->b_dot = 0;
+    return check(e, secrets, count, now);
+}
+
+int vp_b(VantaEntry *e, int held, const VantaSecret *secrets, int count,
+         long long now) {
     if (held) {
-        if (e->b_ignore) return 0;
-        if (!e->b_since) e->b_since = now ? now : 1;
-        if (now - e->b_since < VP_CANCEL_MS) return 0;
+        if (e->b_ignore) return VP_NONE;
+        if (!e->b_since) { /* it goes down */
+            e->b_since = now ? now : 1;
+            e->b_dot = add(e, VP_B, now);
+            return VP_NONE;
+        }
+        if (now - e->b_since < VP_CANCEL_MS) return VP_NONE;
         e->b_ignore = 1;
         e->b_since = 0;
-        return -1;
+        if (e->b_dot && e->count) e->count--;
+        e->b_dot = 0;
+        return VP_CANCEL;
     }
-    int pressed = e->b_since && !e->b_ignore;
+    int complete = e->b_since && !e->b_ignore && e->b_dot && e->count == VP_LENGTH;
     e->b_since = 0;
     e->b_ignore = 0;
-    return pressed;
+    e->b_dot = 0;
+    return complete ? check(e, secrets, count, now) : VP_NONE;
 }

@@ -552,12 +552,20 @@ static void switch_main_tab(int target);
 static bool switch_home_vanta(void);
 static bool launch_by_path(const char *path);
 static bool launch_write_failed; /* why the last launch_by_path() said no */
+static bool launch_refused;      /* locked: a tool was asked for */
 static void launch_failed_toast(void) {
+    if (launch_refused) return; /* it has already said why */
     ui_toast_show(launch_write_failed ? "Could not start the game"
                                       : "No emulator for this game");
 }
 static void vanta_activate(void);
 static int vanta_kid(void);
+static int vanta_locked(void);
+static int tool_program(const char *path);
+static void kid_change_code(void);
+static void search_keep_games(void);
+static int library_select_down; /* SELECT pressed in the Library */
+static void kid_free_art(void);
 static void kid_open(void);
 static void settings_change_language(int delta);
 static bool vanta_confirm_off = false; /* "Switch off?" is on screen */
@@ -1249,7 +1257,7 @@ static const char *settings_layout_keys[] = {"sections", "folder"};
  * and FONT are special (dynamic option lists); ACTION opens the remap wizard. */
 typedef enum { RT_HEADER, RT_INFO, RT_TOGGLE, RT_RANGE, RT_UI_THEME, RT_SETTINGS_LAYOUT, RT_FONT, RT_WALLPAPER,
                RT_WALLFIT, RT_THEME_PACK, RT_ICON_PACK, RT_ROM_SOURCE, RT_OTG_STATUS,
-               RT_CACHE_REBUILD, RT_ACTION, RT_OPEN_APPS, RT_LANGUAGE, RT_RTC_TIME, RT_RTC_SYNC } SRowType;
+               RT_CACHE_REBUILD, RT_ACTION, RT_OPEN_APPS, RT_CHANGE_CODE, RT_LANGUAGE, RT_RTC_TIME, RT_RTC_SYNC } SRowType;
 typedef struct {
     SRowType type;
     const char *label;
@@ -1260,7 +1268,7 @@ typedef struct {
 static const SRow settings_rows[] = {
     { RT_HEADER, "settings.appearance" }, { RT_UI_THEME, "UI theme" }, { RT_THEME_PACK, "settings.background_theme_pack" }, { RT_SETTINGS_LAYOUT, "Settings style" }, { RT_TOGGLE, "Decorative pills", &settings_pillboxes }, { RT_ICON_PACK, "settings.icon_pack" }, { RT_TOGGLE, "settings.center_text", &settings_center_text }, { RT_TOGGLE, "settings.friendly_system_names", &settings_friendly_names }, { RT_FONT, "settings.font" }, { RT_RANGE, "settings.font_size", &settings_font_size, 18, 26, 1 }, { RT_TOGGLE, "settings.battery_colour_mode", &settings_battery_color }, { RT_TOGGLE, "settings.stock_battery_indicator", &settings_stock_battery }, { RT_TOGGLE, "settings.background_images", &settings_backgrounds }, { RT_RANGE, "settings.background_dim", &settings_background_dim, 0, 100, 5 }, { RT_WALLPAPER, "settings.wallpaper" }, { RT_WALLFIT, "settings.background_image_fit" },
     { RT_HEADER, "settings.general" }, { RT_LANGUAGE, "settings.language", &settings_language }, { RT_RANGE, "settings.brightness", &settings_brightness, 0, 100, SETTINGS_BRIGHTNESS_STEP }, { RT_TOGGLE, "settings.animations", &settings_anim }, { RT_TOGGLE, "settings.menu_sounds", &settings_menu_sounds }, { RT_TOGGLE, "settings.hide_extensions", &settings_hide_extensions }, { RT_TOGGLE, "settings.hide_empty_folders", &settings_hide_empty },
-    { RT_HEADER, "settings.library" }, { RT_TOGGLE, "Apps in Settings", &settings_apps_in_settings }, { RT_OPEN_APPS, "Open Apps" }, { RT_ROM_SOURCE, "settings.rom_source" }, { RT_OTG_STATUS, "settings.otg_storage" }, { RT_TOGGLE, "settings.game_switcher", &settings_game_switcher }, { RT_TOGGLE, "Rounded recents screenshots", &settings_rounded_screenshots }, { RT_TOGGLE, "settings.start_in_recents", &settings_load_recents },
+    { RT_HEADER, "settings.library" }, { RT_TOGGLE, "Apps in Settings", &settings_apps_in_settings }, { RT_OPEN_APPS, "Open Apps" }, { RT_CHANGE_CODE, "Change code" }, { RT_ROM_SOURCE, "settings.rom_source" }, { RT_OTG_STATUS, "settings.otg_storage" }, { RT_TOGGLE, "settings.game_switcher", &settings_game_switcher }, { RT_TOGGLE, "Rounded recents screenshots", &settings_rounded_screenshots }, { RT_TOGGLE, "settings.start_in_recents", &settings_load_recents },
     { RT_HEADER, "settings.gameplay" }, { RT_TOGGLE, "settings.quick_resume", &settings_quick_resume }, { RT_TOGGLE, "settings.autosave_autoload", &settings_autosave_autoload }, { RT_TOGGLE, "settings.custom_aspect_ratios", &settings_custom_aspect_ratios },
     { RT_HEADER, "settings.rtc_emulation" }, { RT_RTC_TIME, "settings.rtc_time" }, { RT_RTC_SYNC, "settings.rtc_sync_usb" }, { RT_RANGE, "settings.rtc_bump", &settings_rtc_bump_minutes, 0, 1440, 5 },
     { RT_HEADER, "settings.system" }, { RT_RANGE, "settings.volume", &settings_volume, 0, 100, 5 }, { RT_TOGGLE, "settings.file_cache", &settings_file_cache }, { RT_CACHE_REBUILD, "settings.rebuild_file_cache" }, { RT_TOGGLE, "settings.disable_sleep", &settings_disable_sleep }, { RT_ACTION, "settings.button_mapping" }, { RT_INFO, "settings.version" },
@@ -1509,12 +1517,21 @@ static bool parent_apps(void) {
     return parent_unlocked && vanta_kid();
 }
 
+/* Is a row listed inside its own section? */
+static int settings_row_in_place(int i) {
+    if (settings_rows[i].type == RT_CHANGE_CODE) return 0;
+    if (settings_rows[i].type == RT_OPEN_APPS)
+        return settings_apps_in_settings && !parent_apps();
+    return 1;
+}
+
 static void settings_build_vis_rows(void) {
     int n = 0;
     if (parent_apps() && (settings_layout != SETTINGS_LAYOUT_FOLDER ||
                           settings_folder_section < 0))
-        for (int i = 0; i < SETTINGS_ROW_N; i++)
-            if (settings_rows[i].type == RT_OPEN_APPS) settings_vis_rows[n++] = i;
+        for (int i = 0; i < SETTINGS_ROW_N; i++) /* Change code, Apps & tools */
+            if (settings_rows[i].type == RT_CHANGE_CODE ||
+                settings_rows[i].type == RT_OPEN_APPS) settings_vis_rows[n++] = i;
     if (settings_layout == SETTINGS_LAYOUT_FOLDER) {
         if (settings_folder_section < 0) {
             for (int i = 0; i < SETTINGS_ROW_N; i++)
@@ -1529,8 +1546,7 @@ static void settings_build_vis_rows(void) {
                     continue;
                 }
                 if (section == settings_folder_section &&
-                    (settings_rows[i].type != RT_OPEN_APPS ||
-                     (settings_apps_in_settings && !parent_apps())))
+                    settings_row_in_place(i))
                     settings_vis_rows[n++] = i;
             }
         }
@@ -1546,8 +1562,7 @@ static void settings_build_vis_rows(void) {
                 while (i + 1 < SETTINGS_ROW_N && settings_section_of(i + 1) < 0)
                     i++;
             }
-        } else if (settings_rows[i].type != RT_OPEN_APPS ||
-                   (settings_apps_in_settings && !parent_apps())) {
+        } else if (settings_row_in_place(i)) {
             settings_vis_rows[n++] = i;
         }
     }
@@ -1588,6 +1603,7 @@ static int settings_row_selectable(int i) {
     if (i < 0 || i >= SETTINGS_ROW_N) return 0;
     if (settings_rows[i].type == RT_OPEN_APPS)
         return settings_apps_in_settings || parent_apps();
+    if (settings_rows[i].type == RT_CHANGE_CODE) return parent_apps();
     if (settings_rows[i].type == RT_ROM_SOURCE) return otg_roms_available();
     /* Headers are selectable now (they collapse/expand sections). */
     if (settings_rows[i].type == RT_HEADER) {
@@ -4365,21 +4381,7 @@ static void library_search_closed(void) {
         library_load();
     } else {
         viewing_search = false;
-        int kept = 0; /* only what the browser would show as a game */
-        size_t roms = strlen(ROMS_PATH);
-        char ports[MAX_PATH_LEN];
-        snprintf(ports, sizeof ports, "%s/ports", ROMS_PATH);
-        int have_ports = access(ports, F_OK) == 0;
-        for (int i = 0; i < search_results_count; i++) {
-            const char *folder = get_console_folder(search_results[i].path);
-            if (folder && is_app_folder_name(folder)) continue;
-            const char *path = search_results[i].path;
-            if (!strncmp(path, ROMS_PATH, roms) && path[roms] == '/' &&
-                vanta_search_hidden(path + roms + 1, have_ports)) continue;
-            if (kept != i) search_results[kept] = search_results[i];
-            kept++;
-        }
-        search_results_count = kept;
+        int kept = search_results_count;
         lib.item = lib.row_first = 0;
         lib.in_grid = kept > 0;
     }
@@ -4486,10 +4488,9 @@ static void handle_library_input(void) {
     bool y = input_was_pressed(FROG_BTN_Y);
     bool l = input_was_pressed(FROG_BTN_L1), r = input_was_pressed(FROG_BTN_R1);
     /* on release, so that SELECT+L1 stays the screenshot */
-    static bool select_down;
-    if (input_was_pressed(FROG_BTN_SELECT)) select_down = true;
-    bool select = select_down && !input_is_pressed(FROG_BTN_SELECT);
-    if (select) select_down = false;
+    if (input_was_pressed(FROG_BTN_SELECT)) library_select_down = true;
+    bool select = library_select_down && !input_is_pressed(FROG_BTN_SELECT);
+    if (select) library_select_down = false;
     if (select && lib.in_grid) {
         LibItem game;
         if (library_item(lib.item, &game) && !game.is_dir) library_pick_core(&game);
@@ -4697,11 +4698,15 @@ static void render_library(uint16_t *fb) {
     vanta_battery(fb);
 
     /* the footer is part of the picture; SELECT fits after "Tabs" */
-    uint16_t behind = fb[(size_t)458 * SCREEN_WIDTH + 466];
-    render_rounded_rect(fb, 472, 449, 52, 19, 5, BADGES_TEXT);
-    render_rounded_rect(fb, 473, 450, 50, 17, 4, behind);
-    badges_text(fb, "SELECT", 498, 458, 11, 46, 1, BADGES_TEXT);
-    badges_text(fb, "Emulator", 531, 458, 13, 90, 0, BADGES_TEXT);
+    LibItem focused;
+    if (lib.in_grid && !lib.scan_pending && library_item(lib.item, &focused) &&
+        !focused.is_dir) {
+        uint16_t behind = fb[(size_t)458 * SCREEN_WIDTH + 466];
+        render_rounded_rect(fb, 472, 449, 52, 19, 5, BADGES_TEXT);
+        render_rounded_rect(fb, 473, 450, 50, 17, 4, behind);
+        badges_text(fb, "SELECT", 498, 458, 11, 46, 1, BADGES_TEXT);
+        badges_text(fb, "Emulator", 531, 458, 13, 90, 0, BADGES_TEXT);
+    }
 
     /* left list */
     int count = library_count();
@@ -4765,6 +4770,10 @@ static void render_library(uint16_t *fb) {
  * Settings screen and the tool apps are behind a button-sequence code. */
 #define KID_ART       "settings/"
 #define KID_CODE_FILE SDCARD_BASE "/frogui/parent_code.txt"
+#define KID_CODE_COPY SDCARD_BASE "/cubegm/.vanta_pc"
+#define KID_LOCK_FILE "/tmp/vanta_lock" /* wrong tries, until power-off */
+#define KID_MIN_BRIGHTNESS 10
+#define KID_SETTLE_MS 200
 #define KID_CATEGORIES 5
 #define KID_ROWS 4
 
@@ -4775,10 +4784,13 @@ static struct {
     int cat, row, in_rows;
     int code_screen;
     int from;                 /* where B goes back to */
-    int about_ready, games, badges;
+    int about_ready, badges;
+    long long moved_ms;       /* last key: slow work waits for a rest */
+    int changing;             /* the code screen was opened by "Change code" */
+    int secrets;
     char space[24];
     VantaEntry entry;         /* keeps the lock-out between visits */
-    VantaSecret secret;
+    VantaSecret secret[2];    /* the code file and its backup */
     int second;               /* lock-out countdown last drawn */
     unsigned revision;
     BadgeImg bg, code_bg, panel, cat_focus[KID_CATEGORIES], cat_dim[KID_CATEGORIES];
@@ -4789,6 +4801,12 @@ static struct {
 static int vanta_kid(void) {
     return !strcmp(render_theme_current()->scheme_name, "VantaGlass");
 }
+
+static int vanta_locked(void) {
+    return vanta_kid() && !parent_unlocked;
+}
+
+static int kid_games = -1; /* counted once a session */
 
 static void kid_free_art(void) {
     badge_img_free(&kid.bg);
@@ -4852,6 +4870,8 @@ static void kid_close(void) {
 /* FrogUI's full Settings, with "Apps & tools" on top, until the Home. */
 static void kid_unlock(void) {
     viewing_kid = false;
+    badges_close();
+    kid.changing = 0;
     kid_free_art();
     parent_unlocked = true;
     switch_home_open = 0;
@@ -4863,13 +4883,42 @@ static void kid_unlock(void) {
     ui_transition_start(1);
 }
 
-/* The numbers on the About page, gathered when it is first shown. */
+/* Game files in a folder and its sub-folders, as the Library lists them. */
+static int kid_count_files(const char *path, int depth) {
+    char (*folders)[256] = NULL;
+    int files = 0, count = 0;
+    library_scan(path);
+    for (int i = 0; i < entry_count; i++) {
+        if (!entries[i].is_dir) {
+            files++;
+        } else if (depth < 3) {
+            char (*grown)[256] = realloc(folders, (size_t)(count + 1) * sizeof *folders);
+            if (!grown) break;
+            folders = grown;
+            snprintf(folders[count++], sizeof folders[0], "%s", entries[i].name);
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        char sub[MAX_PATH_LEN];
+        snprintf(sub, sizeof sub, "%s/%s", path, folders[i]);
+        files += kid_count_files(sub, depth + 1);
+    }
+    free(folders);
+    return files;
+}
+
+/* The numbers on the About page. */
 static void kid_about(void) {
-    if (kid.about_ready) return;
-    library_scan_consoles(); /* the Library's way of counting */
-    kid.games = 0;
-    for (int i = 0; i < lib.console_count; i++) kid.games += lib.counts[i];
-    scan_directory(ROMS_PATH);
+    if (kid_games < 0) {
+        library_scan_consoles();
+        kid_games = 0;
+        for (int i = 0; i < lib.console_count; i++) {
+            char path[MAX_PATH_LEN];
+            snprintf(path, sizeof path, "%s/%s", ROMS_PATH, lib.consoles[i]);
+            kid_games += kid_count_files(path, 0);
+        }
+        scan_directory(ROMS_PATH);
+    }
     badges_check(&badges_data);
     kid.badges = 0;
     for (int b = 0; b < VB_COUNT; b++) kid.badges += badges_data.level[b];
@@ -4906,6 +4955,8 @@ static void kid_change(int *value, int delta) {
         *value += delta * r->rstep;
         if (*value < r->rmin) *value = r->rmin;
         if (*value > r->rmax) *value = r->rmax;
+        if (value == &settings_brightness && *value < KID_MIN_BRIGHTNESS)
+            *value = KID_MIN_BRIGHTNESS; /* never a black screen */
     }
     if (*value == old) return;
     settings_preview_row(r);
@@ -4916,9 +4967,23 @@ static void kid_change(int *value, int delta) {
 
 static void kid_open_code(void) {
     kid_save();
-    int have = vp_load(KID_CODE_FILE, &kid.secret);
-    vp_open(&kid.entry, have, input_is_pressed(FROG_BTN_B));
+    int store = vp_load_pair(KID_CODE_FILE, KID_CODE_COPY, kid.secret, &kid.secrets);
+    vp_state_load(KID_LOCK_FILE, &kid.entry, monotonic_ms());
+    vp_open(&kid.entry, store, input_is_pressed(FROG_BTN_B));
+    kid.changing = 0;
     kid.code_screen = 1;
+    ui_transition_start(1);
+}
+
+/* "Change code" in the unlocked Parent Zone: create and confirm. */
+static void kid_change_code(void) {
+    settings_save_file();
+    settings_menu_active = false;
+    vp_open(&kid.entry, VP_STORE_ABSENT, input_is_pressed(FROG_BTN_B));
+    kid.changing = 1;
+    kid.code_screen = 1;
+    kid.revision++;
+    viewing_kid = true;
     ui_transition_start(1);
 }
 
@@ -4933,9 +4998,27 @@ static int kid_store_code(void) {
         memcpy(secret.salt, &seed, sizeof secret.salt);
     }
     secret.hash = vp_hash(secret.salt, kid.entry.code);
-    if (vp_save(KID_CODE_FILE, &secret) != 0) return 0;
+    if (vp_save_pair(KID_CODE_FILE, KID_CODE_COPY, &secret) != 0) return 0;
     sync();
     return 1;
+}
+
+static void kid_code_result(int result) {
+    if (result == VP_UNLOCKED || result == VP_WRONG)
+        vp_state_save(KID_LOCK_FILE, &kid.entry);
+    if (result == VP_UNLOCKED) {
+        kid_unlock();
+    } else if (result == VP_SAVE) {
+        int changed = kid.changing;
+        if (kid_store_code()) {
+            kid_unlock();
+            if (changed) ui_toast_show("Code changed");
+        } else {
+            ui_toast_show("Could not save the code");
+            if (changed) kid_unlock();
+            else kid.code_screen = 0;
+        }
+    }
 }
 
 static void handle_code_input(void) {
@@ -4947,33 +5030,27 @@ static void handle_code_input(void) {
         VP_UP, VP_DOWN, VP_LEFT, VP_RIGHT, VP_A, VP_X, VP_Y, VP_L, VP_R
     };
     long long now = monotonic_ms();
-    int b = vp_b(&kid.entry, input_is_pressed(FROG_BTN_B), now);
-    if (b < 0) { /* held: cancel */
-        kid.code_screen = 0;
-        kid.revision++;
-        ui_transition_start(-1);
+    int dots = kid.entry.count;
+    int result = vp_b(&kid.entry, input_is_pressed(FROG_BTN_B), kid.secret,
+                      kid.secrets, now);
+    if (result == VP_CANCEL) { /* B held */
+        if (kid.changing) {
+            kid_unlock(); /* back to the Parent Zone, code unchanged */
+        } else {
+            kid.code_screen = 0;
+            kid.revision++;
+            ui_transition_start(-1);
+        }
         return;
     }
-    int pressed = b > 0 ? VP_B : -1;
-    for (size_t i = 0; pressed < 0 && i < sizeof buttons / sizeof buttons[0]; i++)
-        if (input_was_pressed(buttons[i])) pressed = codes[i];
-    if (pressed < 0) return;
-    kid.revision++;
-    switch (vp_press(&kid.entry, pressed, &kid.secret, now)) {
-    case VP_UNLOCKED:
-        kid_unlock();
-        break;
-    case VP_SAVE:
-        if (kid_store_code()) {
-            kid_unlock();
-        } else {
-            ui_toast_show("Could not save the code");
-            kid.code_screen = 0;
+    for (size_t i = 0; result == VP_NONE && i < sizeof buttons / sizeof buttons[0]; i++)
+        if (input_was_pressed(buttons[i])) {
+            result = vp_press(&kid.entry, codes[i], kid.secret, kid.secrets, now);
+            kid.revision++;
+            break;
         }
-        break;
-    default:
-        break;
-    }
+    if (kid.entry.count != dots || result != VP_NONE) kid.revision++;
+    kid_code_result(result);
 }
 
 static void handle_kid_input(void) {
@@ -4987,6 +5064,7 @@ static void handle_kid_input(void) {
     bool a = input_was_pressed(FROG_BTN_A), b = input_was_pressed(FROG_BTN_B);
     if (!up && !down && !left && !right && !a && !b) return;
     kid.revision++;
+    kid.moved_ms = monotonic_ms();
 
     if (!kid.in_rows) {
         if (b) {
@@ -5005,7 +5083,6 @@ static void handle_kid_input(void) {
             kid.row = 0;
             ui_menu_tick();
         }
-        if (viewing_kid && kid.cat == KID_ABOUT) kid_about();
         return;
     }
 
@@ -5024,6 +5101,8 @@ static void handle_kid_input(void) {
     } else if (slider && (left || right)) {
         kid_change(kid.row ? &settings_volume : &settings_brightness, right ? 1 : -1);
     } else if (value && (left || right)) {
+        /* the menu restarts: leave word that the Library was open */
+        if (kid.from == KID_FROM_LIBRARY) library_write_place();
         settings_change_language(right ? 1 : -1);
     } else if (a && kid.cat == KID_DISPLAY && kid.row >= 2) {
         kid_change(kid.row == 2 ? &settings_menu_sounds : &settings_anim, 1);
@@ -5032,8 +5111,16 @@ static void handle_kid_input(void) {
 
 /* Every frame while the screen is up: the code screen's timers. */
 static void kid_tick(void) {
-    if (!kid.code_screen) return;
     long long now = monotonic_ms();
+    if (!kid.code_screen) {
+        /* count only once About is on screen and the d-pad is still */
+        if (kid.cat == KID_ABOUT && !kid.about_ready &&
+            now - kid.moved_ms >= KID_SETTLE_MS) {
+            kid_about();
+            kid.revision++;
+        }
+        return;
+    }
     int red = kid.entry.red_until != 0;
     vp_tick(&kid.entry, now);
     int second = kid.entry.locked_until > now
@@ -5077,9 +5164,15 @@ static void render_code(uint16_t *fb) {
     const char *hint = e->mode == VP_ENTER ? "Press the 6-button secret code" :
         e->mode == VP_CREATE ? "Press 6 buttons. Any of D-pad, A, B, X, Y, L, R." :
         "Press the same 6 again to confirm.";
+    uint16_t danger = BADGES_565(0xf8, 0x71, 0x71);
+    if (e->mode == VP_DAMAGED) {
+        badges_text(fb, "Parent Zone", 320, 200, 20, 360, 1, BADGES_TEXT);
+        badges_text(fb, "Code file damaged - ask a parent", 320, 270, 15, 360, 1, danger);
+        badges_text(fb, "Hold B to cancel", 320, 314, 14, 360, 1, BADGES_MUTED);
+        return;
+    }
     badges_text(fb, title, 320, 200, 20, 360, 1, BADGES_TEXT);
     badges_text(fb, hint, 320, 226, 13, 380, 1, BADGES_MUTED);
-    uint16_t danger = BADGES_565(0xf8, 0x71, 0x71);
     for (int i = 0; i < VP_LENGTH; i++) {
         if (i < e->count) kid_disc(fb, 245 + 30 * i, 270, 8, red ? danger : BADGES_ACCENT);
         else vanta_circle(fb, 245 + 30 * i, 270, 8, BADGES_565(0x70, 0x78, 0x88));
@@ -5117,9 +5210,9 @@ static void kid_row(uint16_t *fb, int r, const char *label) {
 }
 
 static void kid_slider(uint16_t *fb, int r, int percent) {
-    int cy = 112 + 50 * r + 23, fill = 104 * percent / 100;
+    int cy = 112 + 50 * r + 23, fill = 90 * percent / 100; /* 452..542 */
     char text[8];
-    render_rounded_rect(fb, 452, cy - 2, 104, 4, 2, BADGES_TRACK);
+    render_rounded_rect(fb, 452, cy - 2, 90, 4, 2, BADGES_TRACK);
     if (fill > 0) render_rounded_rect(fb, 452, cy - 2, fill < 4 ? 4 : fill, 4, 2, BADGES_ACCENT);
     kid_disc(fb, 452 + fill, cy, 8, 0xFFFF);
     snprintf(text, sizeof text, "%d%%", percent);
@@ -5204,15 +5297,17 @@ static void render_kid(uint16_t *fb) {
     }
     case KID_ABOUT: {
         char text[24];
-        kid_about();
         kid_row(fb, 0, "Games");
-        snprintf(text, sizeof text, "%d", kid.games);
+        if (kid.about_ready) snprintf(text, sizeof text, "%d", kid_games);
+        else snprintf(text, sizeof text, "...");
         kid_value(fb, 0, text, 0);
         kid_row(fb, 1, "Badges");
-        snprintf(text, sizeof text, "%d of %d", kid.badges, VB_COUNT * VB_LEVELS);
+        if (kid.about_ready)
+            snprintf(text, sizeof text, "%d of %d", kid.badges, VB_COUNT * VB_LEVELS);
+        else snprintf(text, sizeof text, "...");
         kid_value(fb, 1, text, 0);
         kid_row(fb, 2, "Free space");
-        kid_value(fb, 2, kid.space, 0);
+        kid_value(fb, 2, kid.about_ready ? kid.space : "...", 0);
         kid_row(fb, 3, "Version");
         kid_value(fb, 3, "VANTA 1.0", 0);
         break;
@@ -5443,7 +5538,7 @@ static int is_app_folder_name(const char *name) {
 /* What a locked VANTA menu offers under Media Hub; the rest are tools. */
 static bool is_media_app(const char *key) {
     static const char *const media[] = {
-        "ebook", "froggyreader", "images", "videos", "music", "rockbox"
+        "ebook", "froggyreader", "images", "videos", "music"
     };
     for (size_t i = 0; i < sizeof media / sizeof media[0]; i++)
         if (!strcmp(key, media[i])) return true;
@@ -5844,10 +5939,30 @@ static void search_walk(const char *dir, int depth) {
     closedir(d);
 }
 
+/* Leave only what the browser would show as a game. */
+static void search_keep_games(void) {
+    int kept = 0;
+    size_t roms = strlen(ROMS_PATH);
+    char ports[MAX_PATH_LEN];
+    snprintf(ports, sizeof ports, "%s/ports", ROMS_PATH);
+    int have_ports = access(ports, F_OK) == 0;
+    for (int i = 0; i < search_results_count; i++) {
+        const char *path = search_results[i].path;
+        const char *folder = get_console_folder(path);
+        if (folder && is_app_folder_name(folder)) continue;
+        if (!strncmp(path, ROMS_PATH, roms) && path[roms] == '/' &&
+            vanta_search_hidden(path + roms + 1, have_ports)) continue;
+        if (kept != i) search_results[kept] = search_results[i];
+        kept++;
+    }
+    search_results_count = kept;
+}
+
 static void run_search(void) {
     search_results_count = 0;
     if (search_query[0])
         search_walk(search_scope[0] ? search_scope : ROMS_PATH, 0);
+    if (viewing_library || vanta_locked()) search_keep_games();
 
     /* mirror results into entries[] for the shared list renderer */
     while (search_results_count > entry_capacity) {
@@ -5871,8 +5986,26 @@ static void run_search(void) {
  * everything from the ROM path so all four agree — favourites/recents used to
  * launch the stored core_name directly and so missed the ps1-folder → standalone
  * pcsx4all preference (a ps1 favourite booted pcsx_rearmed instead). */
+/* Programs that reach the card's files or the console itself. */
+static int tool_program(const char *path) {
+    static const char *const tools[] = {
+        FROGSHELL_CORE, ROCKBOX_BIN, USB_MODE_BIN, THEME_INSTALLER_BIN,
+        FROGGYTHEMES_BIN, REBOOT_BIN
+    };
+    for (size_t i = 0; path && i < sizeof tools / sizeof tools[0]; i++)
+        if (!strcmp(path, tools[i])) return 1;
+    return 0;
+}
+
+static bool refuse_tool(void) {
+    launch_refused = true;
+    ui_toast_show("Ask a parent");
+    return false;
+}
+
 static bool launch_by_path(const char *path) {
-    launch_write_failed = false;
+    launch_write_failed = launch_refused = false;
+    if (vanta_locked() && tool_program(path)) return refuse_tool();
     char themes_root[MAX_PATH_LEN], archive_root[MAX_PATH_LEN];
     snprintf(themes_root, sizeof themes_root, "%s/themes/", ROMS_PATH);
     snprintf(archive_root, sizeof archive_root, "%s/ARCHIVE/", SDCARD_BASE);
@@ -5880,6 +6013,7 @@ static bool launch_by_path(const char *path) {
     if ((strncmp(path, themes_root, strlen(themes_root)) == 0 ||
          strncmp(path, archive_root, strlen(archive_root)) == 0) && extension &&
         strcasecmp(extension, ".muxthm") == 0) {
+        if (vanta_locked()) return refuse_tool();
         return request_standalone_launch(THEME_INSTALLER_BIN, path);
     }
     const char *folder = get_console_folder(path);
@@ -5914,6 +6048,8 @@ static bool launch_by_path(const char *path) {
                  folder ? folder : "(none)", core ? core : "(none)", path);
         dbg(msg);
     }
+    /* a tool picked as the "emulator", or a Rockbox folder */
+    if (vanta_locked() && tool_program(core)) return refuse_tool();
     if (ov)
         return request_game_launch(ov, path);         /* explicit override → libretro */
     else if (core) {
@@ -6056,6 +6192,7 @@ static void picker_rows_build(void) {
     if (extf_cores_open)
         for (int i = 0; i < core_choice_count; i++) {
             if (n >= (int)(sizeof(picker_rows_buf)/sizeof(picker_rows_buf[0]))) break;
+            if (vanta_locked() && i && tool_program(core_choices[i].path)) continue;
             picker_rows_buf[n].type = PR_CORE; picker_rows_buf[n].core = i; picker_rows_buf[n].ext = -1; n++;
         }
     if (extf_in_picker) {
@@ -6145,6 +6282,7 @@ static void core_picker_open(const char *dir, const char *name, int is_dir) {
             extf_path[sizeof(extf_path) - 1] = '\0';
         }
     }
+    if (vanta_locked()) extf_in_picker = false; /* emulators only */
     extf_dirty = false;
     core_picker_active = true;
 }
@@ -6587,6 +6725,11 @@ static void handle_settings_menu(void) {
     if (input_was_pressed(FROG_BTN_A) &&
         settings_rows[settings_menu_idx].type == RT_RTC_SYNC) {
         rtc_sync_from_usb();
+        return;
+    }
+    if (input_was_pressed(FROG_BTN_A) &&
+        settings_rows[settings_menu_idx].type == RT_CHANGE_CODE && parent_apps()) {
+        kid_change_code();
         return;
     }
     if (input_was_pressed(FROG_BTN_A) &&
@@ -7664,6 +7807,7 @@ static void handle_input(void) {
         if (!screenshot_chord_down) screenshot_pending = true;
         screenshot_chord_down = true;
         select_pending = false;
+        library_select_down = false;
         l1_tab_pending = false;
         return;
     }
@@ -7919,6 +8063,10 @@ static void handle_input(void) {
     if (input_was_pressed(FROG_BTN_SELECT)) select_pending = true;
     bool select_action = select_pending && !input_is_pressed(FROG_BTN_SELECT);
     if (select_action) select_pending = false;
+    if (select_action && vanta_locked()) {
+        ui_toast_show("Ask a parent");
+        return;
+    }
     if (select_action && !viewing_recents && !viewing_favourites && !viewing_search &&
         selected_index < entry_count &&
         strcmp(entries[selected_index].name, SETTINGS_ENTRY_NAME) != 0 &&
@@ -9416,7 +9564,8 @@ void retro_run(void) {
         sig = sig*33u + (unsigned)view_transition_frame;
         sig = sig*33u + (unsigned)home_slide_frame;
         if (viewing_kid) /* and the battery, twice a minute */
-            sig = sig*33u + kid.revision + (unsigned)(time(NULL) / 30) * 65536u;
+            sig = sig*33u + kid.revision + (unsigned)(time(NULL) / 30) * 65536u +
+                  (unsigned)(settings_volume * 131 + settings_brightness) * 7919u;
         if (viewing_library) /* and the battery, twice a minute */
             sig = sig*33u + lib.revision + (unsigned)(time(NULL) / 30) * 65536u;
         if (viewing_badges) /* battery: redraw each minute */
@@ -9689,6 +9838,7 @@ void retro_run(void) {
         if (viewing_activity)
             render_activity_page(framebuffer);
 
+        if (vanta_locked()) show_select = 0; /* SELECT only says "Ask a parent" */
         render_legend(framebuffer, legend_mode, show_select, show_search);
         }
     }
@@ -9710,7 +9860,12 @@ void retro_run(void) {
         video_cb(present, SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_WIDTH * sizeof(uint16_t));
 }
 
-void retro_reset(void) { viewing_kid = parent_unlocked = false; library_close(); scan_directory(ROMS_PATH); strncpy(current_path, ROMS_PATH, MAX_PATH_LEN-1); }
+void retro_reset(void) {
+    viewing_kid = parent_unlocked = false;
+    settings_menu_active = settings_apps_origin = false;
+    kid_free_art();
+    library_close();
+    switch_home_open = render_theme_current()->home_layout != RENDER_HOME_DEFAULT; scan_directory(ROMS_PATH); strncpy(current_path, ROMS_PATH, MAX_PATH_LEN-1); }
 
 unsigned retro_get_region(void)                                    { return RETRO_REGION_NTSC; }
 size_t   retro_serialize_size(void)                                { return 0; }
