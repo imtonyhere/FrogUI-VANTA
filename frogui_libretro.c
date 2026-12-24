@@ -544,7 +544,8 @@ static void scan_apps_tab(void);
 static void badges_close(void);
 static void switch_main_tab(int target);
 static bool switch_home_vanta(void);
-static void launch_by_path(const char *path);
+static bool launch_by_path(const char *path);
+static void vanta_activate(void);
 int frogui_battery_pct(void);
 static void ui_transition_start(int direction);
 static void home_slide_start(int dir);
@@ -785,8 +786,11 @@ int frogui_battery_charging(void) { return g_batt_charging; }
 int frogui_battery_color_mode(void);   /* defined after settings_battery_color */
 int frogui_battery_pct(void) {
     if (frogui_stock_battery_indicator()) return -1;
-    static int cached = -1, tick = 0;
-    if (cached < 0 || (tick++ % 300) == 0) {
+    static int cached = -1;
+    static long long read_ms;
+    long long now = monotonic_ms();
+    if (cached < 0 || now - read_ms >= 30000) {
+        read_ms = now;
         int a1 = read_adc(0), a5 = read_adc(1);
         cached = (a1 >= 0) ? raw_to_pct(a1) : -1;
         g_batt_charging = (a5 >= 64) ? 1 : 0;
@@ -1286,6 +1290,7 @@ static void settings_apply_style_defaults(void) {
     render_theme_load(style_keys[settings_style],
                       settings_render_scheme_idx > 0 && settings_render_scheme_idx < render_scheme_count
                           ? render_scheme_files[settings_render_scheme_idx] : NULL);
+    vanta_activate();
     banner_set_dim(settings_render_scheme_idx == 0 ? settings_background_dim : 0);
     switch_home_open = render_theme_current()->home_layout != RENDER_HOME_DEFAULT;
     switch_home_index = 0;
@@ -3281,7 +3286,12 @@ static void enter_activity_view(void) {
 #define BADGES_ACCENT BADGES_565(0x96, 0xd2, 0xff)
 #define BADGES_TRACK  BADGES_565(0x3a, 0x44, 0x58)
 
-typedef struct { int w, h; uint16_t *px; uint8_t *a; } BadgeImg; /* a NULL = opaque */
+typedef struct {
+    int w, h;
+    uint16_t *px;
+    uint8_t *a; /* NULL = opaque */
+    int failed; /* do not decode again (VANTA Home) */
+} BadgeImg;
 
 /* Loaded when the screen opens, freed when it closes. */
 static struct {
@@ -3566,13 +3576,27 @@ static struct {
     int boxed[VH_RECENTS];                  /* tile holds box art */
     char path[VH_RECENTS][MAX_PATH_LEN];    /* what each tile was made for */
 } vanta_art;
-static int vanta_present = -1;
+static int vanta_present = -1;          /* -1: not checked for this theme */
+static bool vanta_missing_notice;
 
-static int vanta_available(void) {
-    if (vanta_present < 0)
-        vanta_present = SCREEN_WIDTH == BADGES_W && SCREEN_HEIGHT == BADGES_H &&
-                        access(VANTA_ART "/home_card0.png", R_OK) == 0;
-    return vanta_present;
+/* Every picture the Home needs, at its exact size (reads the headers only). */
+static int vanta_check_art(void) {
+    static const struct { const char *name; int w, h; } files[] = {
+        {"home_card0.png", 640, 480}, {"home_card1.png", 640, 480},
+        {"home_card2.png", 640, 480}, {"home_card3.png", 640, 480},
+        {"home_recent.png", 640, 480}, {"all0.png", 68, 72},
+        {"all1.png", 68, 72}, {"all2.png", 68, 72}, {"all3.png", 68, 72},
+        {"tile_focus.png", 72, 72}, {"recent_empty.png", 300, 68}
+    };
+    if (SCREEN_WIDTH != BADGES_W || SCREEN_HEIGHT != BADGES_H) return 0;
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        char path[256];
+        int w, h, channels;
+        snprintf(path, sizeof path, VANTA_ART "/%s", files[i].name);
+        if (!stbi_info(path, &w, &h, &channels) || w != files[i].w || h != files[i].h)
+            return 0;
+    }
+    return 1;
 }
 
 static void vanta_home_free(void) {
@@ -3581,6 +3605,22 @@ static void vanta_home_free(void) {
     badge_img_free(&vanta_art.empty);
     badge_img_free(&vanta_art.ring);
     memset(vanta_art.path, 0, sizeof vanta_art.path);
+}
+
+/* Called whenever a theme is loaded. A VANTA theme without its pictures gets
+ * the standard home, so Settings can still be reached. */
+static void vanta_activate(void) {
+    if (render_theme_current()->home_layout != RENDER_HOME_VANTA) {
+        vanta_home_free();
+        vanta_present = -1;
+        vanta_missing_notice = false;
+        return;
+    }
+    if (vanta_present < 0) {
+        vanta_present = vanta_check_art();
+        vanta_missing_notice = !vanta_present;
+    }
+    if (!vanta_present) render_theme_set_home_layout(RENDER_HOME_SWITCH);
 }
 
 static void vanta_focus_load(void) {
@@ -3603,13 +3643,16 @@ static void vanta_focus_save(void) {
 
 /* Up to VH_RECENTS games, newest first; programs and e-books are left out. */
 static int vanta_recents(const RecentGame *out[VH_RECENTS]) {
+    static const char *const app_cores[] = {
+        EBOOK_BIN, IMAGE_BIN, VIDEO_BIN, ROCKBOX_BIN, FROGGYREADER_CORE, NULL
+    };
     const RecentGame *list = recent_games_get_list();
     int count = recent_games_get_count(), n = 0;
     for (int i = 0; i < count && n < VH_RECENTS; i++) {
-        const char *path = list[i].full_path;
-        if (!path[0] || strstr(path, "/cubegm/") || strstr(path, "/roms/epub/"))
-            continue;
-        out[n++] = &list[i];
+        const char *folder = get_console_folder(list[i].full_path);
+        if (vanta_is_game(list[i].core_name, list[i].full_path,
+                          folder && is_app_folder_name(folder), app_cores))
+            out[n++] = &list[i];
     }
     return n;
 }
@@ -3618,10 +3661,13 @@ static int vanta_img(BadgeImg *img, const char *name, int w, int h, int alpha) {
     char path[256];
     int sw = 0, sh = 0, channels;
     if (img->px) return 1;
+    if (img->failed) return 0;
     snprintf(path, sizeof path, VANTA_ART "/%s", name);
     unsigned char *rgba = stbi_load(path, &sw, &sh, &channels, 4);
-    int ok = badge_img_cut(img, rgba, sw, sh, 0, 0, w, h, alpha);
+    int ok = sw == w && sh == h &&
+             badge_img_cut(img, rgba, sw, sh, 0, 0, w, h, alpha);
     if (rgba) stbi_image_free(rgba);
+    img->failed = !ok;
     return ok;
 }
 
@@ -3717,16 +3763,20 @@ static void vanta_battery(uint16_t *fb) {
     char text[8];
     if (pct < 0) return;
     if (pct > 100) pct = 100;
-    uint16_t color = pct <= 15 ? BADGES_565(0xff, 0x6b, 0x6b) : BADGES_TEXT;
-    int x = 562, y = 26;
+    int charging = frogui_battery_charging();
+    uint16_t color = !charging && pct <= 15 ? BADGES_565(0xff, 0x6b, 0x6b)
+                                            : BADGES_TEXT;
+    uint16_t fill = charging ? BADGES_565(0x3d, 0xdc, 0x84) : color;
+    int x = charging ? 552 : 562, y = 26; /* room for the "+" */
     render_fill_rect(fb, x + 1, y, 22, 2, color);
     render_fill_rect(fb, x + 1, y + 11, 22, 2, color);
     render_fill_rect(fb, x, y + 1, 2, 11, color);
     render_fill_rect(fb, x + 22, y + 1, 2, 11, color);
     render_fill_rect(fb, x + 25, y + 4, 2, 5, color);
-    render_fill_rect(fb, x + 4, y + 4, 16 * pct / 100, 5, color);
-    snprintf(text, sizeof text, "%d%%", pct);
-    badges_text(fb, text, 624, 32, 13, 34, 2, BADGES_TEXT);
+    render_fill_rect(fb, x + 4, y + 4, 16 * pct / 100, 5, fill);
+    snprintf(text, sizeof text, "%s%d%%", charging ? "+" : "", pct);
+    badges_text(fb, text, 624, 32, 13, charging ? 44 : 34, 2,
+                charging ? fill : BADGES_TEXT);
 }
 
 static void render_vanta_home(uint16_t *fb) {
@@ -3745,7 +3795,7 @@ static void render_vanta_home(uint16_t *fb) {
     vanta_battery(fb);
 
     if (!recents) {
-        if (vanta_img(&vanta_art.empty, "recent_empty.png", 300, 68, 0))
+        if (vanta_img(&vanta_art.empty, "recent_empty.png", 300, 68, 1))
             badges_blit(fb, &vanta_art.empty, 0, 0, 300, 68, 12, 94);
         badges_text(fb, "No games played yet", 32, 118, 15, 268, 0, BADGES_TEXT);
         badges_text(fb, "Pick one in Game Library", 32, 140, 13, 268, 0, BADGES_MUTED);
@@ -3757,7 +3807,7 @@ static void render_vanta_home(uint16_t *fb) {
         vanta_art.all_slot = recents;
     }
     snprintf(name, sizeof name, "all%d.png", recents);
-    if (vanta_img(&vanta_art.all, name, 68, 72, 0))
+    if (vanta_img(&vanta_art.all, name, 68, 72, 1))
         badges_blit(fb, &vanta_art.all, 0, 0, 68, 72, 16 + recents * 70 - 4, 94);
 
     if (!vanta_focus.recent_row) return;
@@ -3774,8 +3824,8 @@ static void render_vanta_home(uint16_t *fb) {
 static void handle_vanta_home(void) {
     const RecentGame *games[VH_RECENTS];
     int recents = vanta_recents(games);
-    VantaFocus before = vanta_focus;
     vanta_home_clamp(&vanta_focus, recents);
+    VantaFocus before = vanta_focus;
     if (input_repeat(FROG_BTN_LEFT)) vanta_home_move(&vanta_focus, VH_LEFT, recents);
     if (input_repeat(FROG_BTN_RIGHT)) vanta_home_move(&vanta_focus, VH_RIGHT, recents);
     if (input_repeat(FROG_BTN_UP)) vanta_home_move(&vanta_focus, VH_UP, recents);
@@ -3796,7 +3846,17 @@ static void handle_vanta_home(void) {
             /* the list moves when a game starts, so keep our own copy */
             char path[MAX_PATH_LEN];
             snprintf(path, sizeof path, "%s", games[vanta_focus.tile]->full_path);
-            launch_by_path(path);
+            input_log_activation();
+            /* The game moves to the first tile. Saved before launching: the
+             * launcher stops this program as soon as it sees the request. */
+            int tile = vanta_focus.tile;
+            vanta_focus.tile = 0;
+            vanta_focus_save();
+            if (!launch_by_path(path)) {
+                vanta_focus.tile = tile;
+                vanta_focus_save();
+                ui_toast_show("No emulator for this game");
+            }
         } else {
             ui_transition_start(1);
             switch_home_open = 0;
@@ -4436,7 +4496,7 @@ static void run_search(void) {
  * everything from the ROM path so all four agree — favourites/recents used to
  * launch the stored core_name directly and so missed the ps1-folder → standalone
  * pcsx4all preference (a ps1 favourite booted pcsx_rearmed instead). */
-static void launch_by_path(const char *path) {
+static bool launch_by_path(const char *path) {
     char themes_root[MAX_PATH_LEN], archive_root[MAX_PATH_LEN];
     snprintf(themes_root, sizeof themes_root, "%s/themes/", ROMS_PATH);
     snprintf(archive_root, sizeof archive_root, "%s/ARCHIVE/", SDCARD_BASE);
@@ -4445,7 +4505,7 @@ static void launch_by_path(const char *path) {
          strncmp(path, archive_root, strlen(archive_root)) == 0) && extension &&
         strcasecmp(extension, ".muxthm") == 0) {
         request_standalone_launch(THEME_INSTALLER_BIN, path);
-        return;
+        return true;
     }
     const char *folder = get_console_folder(path);
     char ports_root[MAX_PATH_LEN];
@@ -4454,7 +4514,7 @@ static void launch_by_path(const char *path) {
         extension &&
         strcasecmp(extension, ".sh") == 0) {
         request_standalone_launch(path, path);
-        return;
+        return true;
     }
     /* Runtime assets are kept beside the launcher, but are not games. This
      * guard also protects stale favourites/recents created before the
@@ -4463,7 +4523,7 @@ static void launch_by_path(const char *path) {
         const char *dot = strrchr(path, '.');
         if (!dot || strcasecmp(dot, ".claw") != 0) {
             dbg("launch: ignored non-launcher openclaw asset");
-            return;
+            return false;
         }
     }
     char dir[MAX_PATH_LEN];
@@ -4496,7 +4556,9 @@ static void launch_by_path(const char *path) {
             request_game_launch(core, path);
     } else {
         dbg("launch: no core mapping for path");
+        return false;
     }
+    return true;
 }
 
 static void search_launch(int idx) {
@@ -5158,8 +5220,7 @@ static bool switch_home_view(void) {
            !settings_menu_active && !viewing_recents && !viewing_favourites &&
            !viewing_apps && !apps_browsing && !viewing_activity && !viewing_badges && !viewing_search &&
            !viewing_info &&
-           strcmp(current_path, ROMS_PATH) == 0 &&
-           (render_theme_current()->home_layout != RENDER_HOME_VANTA || vanta_available());
+           strcmp(current_path, ROMS_PATH) == 0;
 }
 
 static bool switch_home_vanta(void) {
@@ -5354,10 +5415,12 @@ static void render_switch_home(uint16_t *fb) {
 
     int scale = SCREEN_HEIGHT / 480;
     if (scale < 1) scale = 1;
-    int clock_w = font_measure_text(clock_text);
-    font_draw_text(fb, SCREEN_WIDTH, SCREEN_HEIGHT,
-                   (SCREEN_WIDTH - clock_w) / 2,
-                   17 * scale, clock_text, 0x0000);
+    if (strcmp(render_theme_current()->scheme_name, "VantaGlass")) { /* no clock */
+        int clock_w = font_measure_text(clock_text);
+        font_draw_text(fb, SCREEN_WIDTH, SCREEN_HEIGHT,
+                       (SCREEN_WIDTH - clock_w) / 2,
+                       17 * scale, clock_text, 0x0000);
+    }
 
     int label_w = font_measure_text(labels[switch_home_index]);
     font_draw_text(fb, SCREEN_WIDTH, SCREEN_HEIGHT,
@@ -6371,6 +6434,15 @@ static void handle_input(void) {
         return;
     }
 
+    /* START on the top-level consoles list always reaches Settings. */
+    if (input_was_pressed(FROG_BTN_START) && !switch_home_view() &&
+        strcmp(current_path, ROMS_PATH) == 0 && !viewing_recents &&
+        !viewing_favourites && !viewing_apps && !apps_browsing &&
+        !viewing_search && !viewing_activity) {
+        switch_main_tab(MAIN_TAB_SETTINGS);
+        return;
+    }
+
     if (input_was_pressed(FROG_BTN_L2) && !switch_home_view() &&
         strcmp(current_path, ROMS_PATH) == 0 && !viewing_recents &&
         !viewing_favourites && !viewing_apps && !apps_browsing &&
@@ -7156,7 +7228,6 @@ void retro_init(void) {
     badges_close();
     badges_check(&badges_data);
     vanta_focus_load();
-    vanta_present = -1;
     dbg("retro_init complete");
 }
 
@@ -7695,7 +7766,10 @@ void retro_run(void) {
     strncpy(old_path, current_path, sizeof old_path - 1);
     old_path[sizeof old_path - 1] = '\0';
     handle_input();
-    if (!switch_home_vanta()) vanta_home_free(); /* another theme */
+    if (vanta_missing_notice && !ui_toast_frames) { /* after any start-up message */
+        ui_toast_show("VANTA pictures missing - using standard home");
+        vanta_missing_notice = false;
+    }
     RenderThemeScreen theme_screen = (settings_menu_active || viewing_info) ? RENDER_SCREEN_SETTINGS :
         viewing_recents ? RENDER_SCREEN_RECENTS :
         (viewing_apps || apps_browsing || viewing_activity || viewing_badges) ? RENDER_SCREEN_APPS :
@@ -7879,7 +7953,8 @@ void retro_run(void) {
                            settings_background_dim != banner_last_dim ||
                            settings_render_scheme_idx != banner_last_renderer);
         }
-        if (need_reload && !(viewing_recents && settings_game_switcher)) {
+        if (need_reload && !(viewing_recents && settings_game_switcher) &&
+            !(switch_home_view() && switch_home_vanta())) {
             /* GameSwitcher paints its own full panel. Leave the Games banner
              * and its cache keys untouched while Recents is open, so returning
              * to Games does not decode the same background from SD again. */
@@ -7976,7 +8051,8 @@ void retro_run(void) {
             sig = sig*33u + (unsigned)game_switcher_fullscreen;
             for (const char *p = current_path; *p; p++) sig = sig*33u + (unsigned char)*p;
         }
-        redraw = first || sig != last_sig || banner_is_animating() ||
+        redraw = first || sig != last_sig ||
+                 (banner_is_animating() && !(switch_home_view() && switch_home_vanta())) ||
                  system_carousel_is_animating() ||
                  pill_animation_active(&menu_pill_animation) ||
                  activity_marquee_active() || system_grid_marquee_active() ||
@@ -8031,7 +8107,9 @@ void retro_run(void) {
     } else {
         /* Keep calling banner_render while a banner is being built in row
          * batches; otherwise the first pending batch would never advance. */
-        if (banner_is_loaded() || banner_is_animating())
+        if (switch_home_view() && switch_home_vanta())
+            ; /* its own picture covers the whole screen */
+        else if (banner_is_loaded() || banner_is_animating())
             banner_render(framebuffer);
         else
             render_clear_screen(framebuffer);

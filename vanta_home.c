@@ -88,6 +88,14 @@ int vanta_widest_word(const char *name, VantaMeasure measure, void *context) {
     return widest;
 }
 
+int vanta_is_game(const char *core, const char *path, int app_folder,
+                  const char *const *app_cores) {
+    if (!path[0] || app_folder || strstr(path, "/cubegm/")) return 0;
+    for (; *app_cores; app_cores++)
+        if (!strcmp(core, *app_cores)) return 0;
+    return 1;
+}
+
 unsigned vanta_name_colour(const char *name, unsigned count) {
     uint32_t h = 2166136261u; /* FNV-1a */
     for (; *name; name++) h = (h ^ (unsigned char)*name) * 16777619u;

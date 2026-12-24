@@ -86,6 +86,19 @@ int main(void) {
     }
     EQ(vanta_widest_word("Lan Master", measure, 0), 60);
 
+    /* which Recents entries are games */
+    {
+        static const char *const apps[] = {"/mnt/sdcard/cubegm/ebook",
+            "/mnt/sdcard/cubegm/cores/froggyreader_libretro.so", 0};
+        const char *gb = "/mnt/sdcard/cubegm/cores/gambatte_libretro.so";
+        EQ(vanta_is_game(gb, "/mnt/sdcard/roms/gb/a.gb", 0, apps), 1);
+        EQ(vanta_is_game(gb, "", 0, apps), 0);
+        EQ(vanta_is_game(gb, "/mnt/sdcard/cubegm/cores/x.so", 0, apps), 0);
+        EQ(vanta_is_game(gb, "/mnt/sdcard/roms/music/a.mp3", 1, apps), 0);
+        EQ(vanta_is_game(apps[0], "/mnt/sdcard/roms/gb/book.pdf", 0, apps), 0);
+        EQ(vanta_is_game(apps[1], "/mnt/sdcard/roms/gb/b.epub", 0, apps), 0);
+    }
+
     /* colour: stable and in range */
     EQ(vanta_name_colour("Anguna", 9), vanta_name_colour("Anguna", 9));
     EQ(vanta_name_colour("Anguna", 9) < 9, 1);

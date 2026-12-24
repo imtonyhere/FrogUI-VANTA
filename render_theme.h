@@ -84,6 +84,8 @@ typedef struct {
 void render_theme_load(const char *style_name, const char *scheme_name);
 void render_theme_set_screen(RenderThemeScreen screen);
 const RenderTheme *render_theme_current(void);
+/* Replace the loaded theme's home layout (until the next load). */
+void render_theme_set_home_layout(RenderHomeLayout layout);
 int render_theme_font_size(void);
 const char *render_theme_font_file(void);
 int render_theme_background(char *path, unsigned path_size);

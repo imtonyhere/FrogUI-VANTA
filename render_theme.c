@@ -393,6 +393,10 @@ void render_theme_set_screen(RenderThemeScreen screen) {
 
 const RenderTheme *render_theme_current(void) { return &current; }
 
+void render_theme_set_home_layout(RenderHomeLayout layout) {
+    base_theme.home_layout = current.home_layout = layout;
+}
+
 int render_theme_font_size(void) { return current.font_size; }
 const char *render_theme_font_file(void) { return current.font_file; }
 

@@ -34,6 +34,13 @@ int vanta_wrap(const char *name, char lines[VH_NAME_LINES][VH_LINE_CAP],
 /* Width of the widest single word, upper-cased. */
 int vanta_widest_word(const char *name, VantaMeasure measure, void *context);
 
+/* Is a Recents entry a game? app_folder: the game sits in an e-book, picture,
+ * music or video folder. app_cores (NULL-ended) are the programs that open
+ * those. Real emulator cores live under /cubegm/, so only the game's own path
+ * is checked for that. */
+int vanta_is_game(const char *core, const char *path, int app_folder,
+                  const char *const *app_cores);
+
 /* A stable 0..count-1 choice for a name. */
 unsigned vanta_name_colour(const char *name, unsigned count);
 
