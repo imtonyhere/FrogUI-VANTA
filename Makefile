@@ -48,6 +48,7 @@ OBJS := $(APP_OUTDIR)/frogui_libretro.lo \
         $(APP_OUTDIR)/vanta_badges.lo \
         $(APP_OUTDIR)/vanta_home.lo \
         $(APP_OUTDIR)/vanta_library.lo \
+        $(APP_OUTDIR)/vanta_media.lo \
         $(APP_OUTDIR)/vanta_parent.lo \
         $(SB_OBJ) \
         $(HB_OBJ)
