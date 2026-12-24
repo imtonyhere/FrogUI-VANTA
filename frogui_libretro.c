@@ -553,6 +553,9 @@ static void launch_failed_toast(void) {
                                       : "No emulator for this game");
 }
 static void vanta_activate(void);
+static bool vanta_confirm_off = false; /* "Switch off?" is on screen */
+static void request_builtin_launch(const char *bin_path);
+static void core_picker_open(const char *dir, const char *name, int is_dir);
 static void library_enter(void);
 static void library_tick(void);
 static void vanta_home_free(void);
@@ -738,9 +741,16 @@ static void fb1_clear_battery_zone(void) {
     }
     if (!mem || pitch <= 0 || vh <= 0 || mapped_rows <= 0) return;
 
-    int right_x = vx + vw - corner_w;
+    /* The box above is sized for FrogUI's own icon at the scale of the first
+     * theme seen. The VANTA theme draws at 1x, which left part of the stock
+     * glyph showing, so it clears a box that surely covers it. */
+    int vanta = !strcmp(render_theme_current()->scheme_name, "VantaGlass");
+    int box_w = vanta && corner_w < 140 ? 140 : corner_w;
+    int box_h = vanta && corner_h < 70 ? 70 : corner_h;
+
+    int right_x = vx + vw - box_w;
     if (right_x < 0) right_x = 0;
-    size_t want_bytes = (size_t)corner_w * bpp;
+    size_t want_bytes = (size_t)box_w * bpp;
     size_t right_off = (size_t)right_x * bpp;
     size_t right_bytes = right_off < (size_t)pitch
                        ? min(want_bytes, (size_t)pitch - right_off) : 0;
@@ -748,9 +758,9 @@ static void fb1_clear_battery_zone(void) {
     /* R36SX's stock battery glyph is top-right on page zero. Do not clear
      * other corners/pages: those transparent writes survive a hard shutdown
      * and expose the stale TreeFrogUI frame under the stock logo. */
-    int top_y = UI_S(10) - 15;
+    int top_y = vanta ? 0 : UI_S(10) - 15;
     if (top_y < 0) top_y = 0;
-    for (int y = top_y; y < top_y + corner_h && y < vh; y++) {
+    for (int y = top_y; y < top_y + box_h && y < vh; y++) {
         size_t ro = (size_t)y * pitch + right_off;
         if (right_bytes && ro + right_bytes <= map_len)
             memset(mem + ro, 0, right_bytes);
@@ -3351,8 +3361,11 @@ static void badges_free(void) {
     }
 }
 
+static bool badges_from_home = false;
+
 static void badges_close(void) {
     viewing_badges = false;
+    badges_from_home = false;
     badges_free();
 }
 
@@ -3443,7 +3456,16 @@ static void handle_badges_input(void) {
     int col = badges_selected % 3, row = badges_selected / 3;
     if (input_was_pressed(FROG_BTN_B)) {
         ui_transition_start(-1);
-        scan_apps_tab(); /* closes this screen */
+        if (badges_from_home) {
+            badges_close();
+            strncpy(current_path, ROMS_PATH, MAX_PATH_LEN - 1);
+            current_path[MAX_PATH_LEN - 1] = '\0';
+            scan_directory(current_path);
+            save_games_tab_entries();
+            switch_home_open = 1;
+        } else {
+            scan_apps_tab(); /* closes this screen */
+        }
         return;
     }
     if (input_repeat(FROG_BTN_LEFT) && col > 0) col--;
@@ -3583,7 +3605,7 @@ static void render_badges(uint16_t *fb) {
 #define VANTA_ART        SDCARD_BASE "/frogui/res/vanta"
 #define VANTA_FOCUS_FILE "/tmp/vanta_focus" /* RAM: lasts until power-off */
 #define VANTA_TILE 60
-#define VANTA_SCREENS 5                    /* 4 card selections + recent row */
+#define VANTA_SCREENS 6                    /* 4 cards, recent row, power button */
 #define VANTA_COLOURS 9
 
 static struct {
@@ -3603,7 +3625,8 @@ static int vanta_check_art(void) {
     static const struct { const char *name; int w, h; } files[] = {
         {"home_card0.png", 640, 480}, {"home_card1.png", 640, 480},
         {"home_card2.png", 640, 480}, {"home_card3.png", 640, 480},
-        {"home_recent.png", 640, 480}, {"all0.png", 68, 72},
+        {"home_recent.png", 640, 480}, {"home_power.png", 640, 480},
+        {"all0.png", 68, 72},
         {"all1.png", 68, 72}, {"all2.png", 68, 72}, {"all3.png", 68, 72},
         {"tile_focus.png", 72, 72}, {"recent_empty.png", 300, 68}
     };
@@ -3647,7 +3670,7 @@ static void vanta_focus_load(void) {
     FILE *f = fopen(VANTA_FOCUS_FILE, "r");
     memset(&vanta_focus, 0, sizeof vanta_focus);
     if (!f) return;
-    if (fscanf(f, "%d %d %d", &vanta_focus.recent_row, &vanta_focus.card,
+    if (fscanf(f, "%d %d %d", &vanta_focus.row, &vanta_focus.card,
                &vanta_focus.tile) != 3)
         memset(&vanta_focus, 0, sizeof vanta_focus);
     fclose(f);
@@ -3656,7 +3679,7 @@ static void vanta_focus_load(void) {
 static void vanta_focus_save(void) {
     FILE *f = fopen(VANTA_FOCUS_FILE, "w");
     if (!f) return;
-    fprintf(f, "%d %d %d\n", vanta_focus.recent_row, vanta_focus.card,
+    fprintf(f, "%d %d %d\n", vanta_focus.row, vanta_focus.card,
             vanta_focus.tile);
     fclose(f);
 }
@@ -3816,14 +3839,31 @@ static void vanta_battery(uint16_t *fb) {
                 charging ? fill : BADGES_TEXT);
 }
 
+static void render_vanta_home_parts(uint16_t *fb);
+
+/* "Switch off?", over the Home. */
+static void vanta_confirm_draw(uint16_t *fb) {
+    render_rounded_rect(fb, 190, 186, 260, 108, 14, BADGES_565(0x8a, 0x96, 0xaa));
+    render_rounded_rect(fb, 191, 187, 258, 106, 13, BADGES_565(0x12, 0x1b, 0x2c));
+    badges_text(fb, "Switch off?", 320, 222, 18, 230, 1, BADGES_TEXT);
+    badges_text(fb, "A  Yes    B  No", 320, 260, 13, 230, 1, BADGES_MUTED);
+}
+
 static void render_vanta_home(uint16_t *fb) {
+    render_vanta_home_parts(fb);
+    if (vanta_confirm_off) vanta_confirm_draw(fb);
+}
+
+static void render_vanta_home_parts(uint16_t *fb) {
     const RecentGame *games[VH_RECENTS];
     int recents = vanta_recents(games);
     vanta_home_clamp(&vanta_focus, recents);
 
-    int which = vanta_focus.recent_row ? VH_CARDS : vanta_focus.card;
+    int which = vanta_focus.row == VH_ROW_RECENT ? VH_CARDS :
+                vanta_focus.row == VH_ROW_POWER ? VH_CARDS + 1 : vanta_focus.card;
     char name[24];
     if (which == VH_CARDS) snprintf(name, sizeof name, "home_recent.png");
+    else if (which == VH_CARDS + 1) snprintf(name, sizeof name, "home_power.png");
     else snprintf(name, sizeof name, "home_card%d.png", which);
     if (vanta_img(&vanta_art.screen[which], name, BADGES_W, BADGES_H, 0))
         badges_blit(fb, &vanta_art.screen[which], 0, 0, BADGES_W, BADGES_H, 0, 0);
@@ -3847,7 +3887,7 @@ static void render_vanta_home(uint16_t *fb) {
     if (vanta_img(&vanta_art.all, name, 68, 72, 1))
         badges_blit(fb, &vanta_art.all, 0, 0, 68, 72, 16 + recents * 70 - 4, 94);
 
-    if (!vanta_focus.recent_row) return;
+    if (vanta_focus.row != VH_ROW_RECENT) return;
     int tile_x = 16 + vanta_focus.tile * 70, game = vanta_focus.tile < recents;
     if (vanta_img(&vanta_art.ring, "tile_focus.png", 72, 72, 1))
         badges_blit(fb, &vanta_art.ring, 0, 0, 72, 72, tile_x - 6, 98 - 6);
@@ -3860,6 +3900,15 @@ static void render_vanta_home(uint16_t *fb) {
 }
 
 static void handle_vanta_home(void) {
+    if (vanta_confirm_off) { /* only A and B while the question is up */
+        if (input_was_pressed(FROG_BTN_A)) {
+            vanta_confirm_off = false;
+            request_builtin_launch(SHUTDOWN_BIN); /* as the Shutdown app does */
+        } else if (input_was_pressed(FROG_BTN_B)) {
+            vanta_confirm_off = false;
+        }
+        return;
+    }
     const RecentGame *games[VH_RECENTS];
     int recents = vanta_recents(games);
     vanta_home_clamp(&vanta_focus, recents);
@@ -3879,7 +3928,12 @@ static void handle_vanta_home(void) {
         return;
     }
     if (!input_was_pressed(FROG_BTN_A)) return; /* B does nothing here */
-    if (vanta_focus.recent_row) {
+    if (vanta_focus.row == VH_ROW_POWER) {
+        if (access(SHUTDOWN_BIN, X_OK) != 0)
+            ui_toast_show("Shutdown is not available");
+        else
+            vanta_confirm_off = true;
+    } else if (vanta_focus.row == VH_ROW_RECENT) {
         if (vanta_focus.tile < recents) {
             /* the list moves when a game starts, so keep our own copy */
             char path[MAX_PATH_LEN];
@@ -3910,10 +3964,18 @@ static void handle_vanta_home(void) {
         scan_directory(ROMS_PATH);
         selected_index = 0;
         scroll_offset = 0;
-    } else {
+    } else if (vanta_focus.card == VH_CARD_MEDIA) {
         switch_home_open = 0;
-        switch_main_tab(vanta_focus.card == VH_CARD_MEDIA ? MAIN_TAB_APPS
-                                                          : MAIN_TAB_SETTINGS);
+        switch_main_tab(MAIN_TAB_APPS);
+    } else {
+        int apps_selected = apps_tab_selected;
+        ui_transition_start(1);
+        enter_badges_view(); /* stays on the Home if its art is missing */
+        if (viewing_badges) {
+            badges_from_home = true;
+            switch_home_open = 0;
+            apps_tab_selected = apps_selected;
+        }
     }
 }
 
@@ -4137,7 +4199,8 @@ static void library_set_console(int console) {
 
 /* Called every frame: does the work that waited for the d-pad to rest. */
 static void library_tick(void) {
-    if (search_kbd_active || monotonic_ms() - lib.moved_ms < VL_SETTLE_MS) return;
+    if (search_kbd_active || core_picker_active ||
+        monotonic_ms() - lib.moved_ms < VL_SETTLE_MS) return;
     if (lib.scan_pending) {
         library_load();
         lib.revision++;
@@ -4199,6 +4262,9 @@ static int library_read_place(void) {
     return ok;
 }
 
+/* Read the console folders and go back to where lib_place says we were. */
+static void library_restore(void);
+
 static void library_enter(void) {
     ui_transition_start(1);
     switch_home_open = 0;
@@ -4206,6 +4272,11 @@ static void library_enter(void) {
     lib.moved_ms = 0;
     lib.art_pending = 0;
     library_load_stats();
+    library_restore();
+    viewing_library = true;
+}
+
+static void library_restore(void) {
     library_scan_consoles();
     lib.tab = lib.back_tab =
         lib_place.tab >= VL_ALL && lib_place.tab < VL_SEARCH ? lib_place.tab : VL_ALL;
@@ -4222,7 +4293,17 @@ static void library_enter(void) {
     lib.in_grid = lib_place.in_grid && library_count() > 0;
     if (lib_place.focus[0]) library_find(lib_place.focus);
     lib.revision++;
-    viewing_library = true;
+}
+
+/* SELECT on a game: FrogUI's own emulator list, for that file. */
+static void library_pick_core(const LibItem *item) {
+    char dir[MAX_PATH_LEN];
+    snprintf(dir, sizeof dir, "%s", item->path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = '\0';
+    library_remember();
+    core_picker_open(dir, slash + 1, 0);
 }
 
 static void library_close(void) {
@@ -4377,6 +4458,16 @@ static void handle_library_input(void) {
     bool a = input_was_pressed(FROG_BTN_A), b = input_was_pressed(FROG_BTN_B);
     bool y = input_was_pressed(FROG_BTN_Y);
     bool l = input_was_pressed(FROG_BTN_L1), r = input_was_pressed(FROG_BTN_R1);
+    /* on release, so that SELECT+L1 stays the screenshot */
+    static bool select_down;
+    if (input_was_pressed(FROG_BTN_SELECT)) select_down = true;
+    bool select = select_down && !input_is_pressed(FROG_BTN_SELECT);
+    if (select) select_down = false;
+    if (select && lib.in_grid) {
+        LibItem game;
+        if (library_item(lib.item, &game) && !game.is_dir) library_pick_core(&game);
+        return;
+    }
     if (key < 0 && !a && !b && !y && !l && !r) return;
     lib.revision++;
     if (key >= 0) lib.moved_ms = monotonic_ms();
@@ -4577,6 +4668,13 @@ static void render_library(uint16_t *fb) {
     else
         render_clear_screen(fb);
     vanta_battery(fb);
+
+    /* the footer is part of the picture; SELECT fits after "Tabs" */
+    uint16_t behind = fb[(size_t)458 * SCREEN_WIDTH + 466];
+    render_rounded_rect(fb, 472, 449, 52, 19, 5, BADGES_TEXT);
+    render_rounded_rect(fb, 473, 450, 50, 17, 4, behind);
+    badges_text(fb, "SELECT", 498, 458, 11, 46, 1, BADGES_TEXT);
+    badges_text(fb, "Emulator", 531, 458, 13, 90, 0, BADGES_TEXT);
 
     /* left list */
     int count = library_count();
@@ -5484,6 +5582,65 @@ static void picker_cursor_to(int type) {
         if (picker_rows_buf[i].type == type) { core_picker_idx = i; break; }
 }
 
+/* The per-game (or per-folder) emulator list for dir/name. */
+static void core_picker_open(const char *dir, const char *name, int is_dir) {
+    const char *cur;
+    if (is_dir) {
+        snprintf(core_picker_key, sizeof(core_picker_key), "%s/%s",
+                 dir, name);
+        snprintf(core_picker_title, sizeof(core_picker_title), "Folder: %s",
+                 name);
+        cur = core_override_lookup(NULL, core_picker_key);
+    } else {
+        snprintf(core_picker_key, sizeof(core_picker_key), "%s/%s",
+                 dir, name);
+        snprintf(core_picker_title, sizeof(core_picker_title), "Game: %s",
+                 name);
+        cur = core_override_lookup(core_picker_key, NULL);
+    }
+    /* Cursor lands on the active core's row (or the first core row when
+     * the section is collapsed). */
+    core_picker_idx = core_choice_index_for_path(cur);
+    core_picker_current = core_picker_idx;   /* the active core, marked "* " */
+    /* Keep the SELECT menu compact on entry.  Cores are the common
+     * action; extension filtering remains available under its collapsible
+     * section when needed. */
+    extf_cores_open = true;
+    extf_exts_open = false;
+    core_picker_idx += 1;                    /* +1: ">> Cores" header row */
+    core_picker_scroll = 0;
+    if (core_picker_idx >= PICKER_ROWS)
+        core_picker_scroll = core_picker_idx - PICKER_ROWS + 1;
+    /* Extension whitelist block (PS1 family) sits ABOVE the core list.
+     * Show it when SELECTing a filtered system folder itself, or when the
+     * picker is opened on a ROM file inside one. */
+    extf_in_picker = false;
+    extf_inside = false;
+    if (is_dir) {
+        /* Every browsable folder gets the same extension-filter editor;
+         * an empty list simply starts disabled and does not hide files. */
+        {
+            extf_in_picker = true;
+            strncpy(extf_folder, name, sizeof(extf_folder) - 1);
+            extf_folder[sizeof(extf_folder) - 1] = '\0';
+            snprintf(extf_path, sizeof(extf_path), "%s/%s",
+                     dir, name);
+        }
+    } else {
+        const char *cf = get_filter_folder(dir);
+        if (cf) {
+            extf_in_picker = true;
+            extf_inside = true;
+            strncpy(extf_folder, cf, sizeof(extf_folder) - 1);
+            extf_folder[sizeof(extf_folder) - 1] = '\0';
+            strncpy(extf_path, dir, sizeof(extf_path) - 1);
+            extf_path[sizeof(extf_path) - 1] = '\0';
+        }
+    }
+    extf_dirty = false;
+    core_picker_active = true;
+}
+
 static void handle_core_picker(void) {
     picker_rows_build();
     int total = picker_rows_n;
@@ -6227,7 +6384,7 @@ static void render_switch_info(uint16_t *fb) {
 
 static bool menu_pill_view(void) {
     return !settings_menu_active && !viewing_activity && !viewing_badges && !viewing_info &&
-           !viewing_library &&
+           !(viewing_library && !core_picker_active) &&
            !(viewing_recents && settings_game_switcher) &&
            !horizontal_system_view() && !icon_system_view();
 }
@@ -7070,7 +7227,12 @@ static void handle_input(void) {
 
     /* Core picker overlay: choose an override core for the current ROM/folder */
     if (core_picker_active) {
+        bool filter_edited = extf_dirty; /* closing then rescans a folder */
         handle_core_picker();
+        if (viewing_library && !core_picker_active) {
+            if (filter_edited) library_restore();
+            lib.revision++;
+        }
         return;
     }
 
@@ -7245,61 +7407,8 @@ static void handle_input(void) {
         strcmp(entries[selected_index].name, SETTINGS_ENTRY_NAME) != 0 &&
         strcmp(entries[selected_index].name, RECENTS_ENTRY_NAME) != 0 &&
         strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0) {
-        const char *cur;
-        if (entries[selected_index].is_dir) {
-            snprintf(core_picker_key, sizeof(core_picker_key), "%s/%s",
-                     current_path, entries[selected_index].name);
-            snprintf(core_picker_title, sizeof(core_picker_title), "Folder: %s",
-                     entries[selected_index].name);
-            cur = core_override_lookup(NULL, core_picker_key);
-        } else {
-            snprintf(core_picker_key, sizeof(core_picker_key), "%s/%s",
-                     current_path, entries[selected_index].name);
-            snprintf(core_picker_title, sizeof(core_picker_title), "Game: %s",
-                     entries[selected_index].name);
-            cur = core_override_lookup(core_picker_key, NULL);
-        }
-        /* Cursor lands on the active core's row (or the first core row when
-         * the section is collapsed). */
-        core_picker_idx = core_choice_index_for_path(cur);
-        core_picker_current = core_picker_idx;   /* the active core, marked "* " */
-        /* Keep the SELECT menu compact on entry.  Cores are the common
-         * action; extension filtering remains available under its collapsible
-         * section when needed. */
-        extf_cores_open = true;
-        extf_exts_open = false;
-        core_picker_idx += 1;                    /* +1: ">> Cores" header row */
-        core_picker_scroll = 0;
-        if (core_picker_idx >= PICKER_ROWS)
-            core_picker_scroll = core_picker_idx - PICKER_ROWS + 1;
-        /* Extension whitelist block (PS1 family) sits ABOVE the core list.
-         * Show it when SELECTing a filtered system folder itself, or when the
-         * picker is opened on a ROM file inside one. */
-        extf_in_picker = false;
-        extf_inside = false;
-        if (entries[selected_index].is_dir) {
-            /* Every browsable folder gets the same extension-filter editor;
-             * an empty list simply starts disabled and does not hide files. */
-            {
-                extf_in_picker = true;
-                strncpy(extf_folder, entries[selected_index].name, sizeof(extf_folder) - 1);
-                extf_folder[sizeof(extf_folder) - 1] = '\0';
-                snprintf(extf_path, sizeof(extf_path), "%s/%s",
-                         current_path, entries[selected_index].name);
-            }
-        } else {
-            const char *cf = get_filter_folder(current_path);
-            if (cf) {
-                extf_in_picker = true;
-                extf_inside = true;
-                strncpy(extf_folder, cf, sizeof(extf_folder) - 1);
-                extf_folder[sizeof(extf_folder) - 1] = '\0';
-                strncpy(extf_path, current_path, sizeof(extf_path) - 1);
-                extf_path[sizeof(extf_path) - 1] = '\0';
-            }
-        }
-        extf_dirty = false;
-        core_picker_active = true;
+        core_picker_open(current_path, entries[selected_index].name,
+                         entries[selected_index].is_dir);
         return;
     }
 
@@ -8818,8 +8927,9 @@ void retro_run(void) {
             sig = sig*33u + (unsigned)selected_index;
             sig = sig*33u + (unsigned)scroll_offset;
             sig = sig*33u + (unsigned)(switch_home_open * 8 + switch_home_index);
+            sig = sig*33u + (unsigned)vanta_confirm_off;
             if (switch_home_view() && switch_home_vanta()) /* battery: twice a minute */
-                sig = sig*33u + (unsigned)(vanta_focus.recent_row * 64 + vanta_focus.card * 16 +
+                sig = sig*33u + (unsigned)(vanta_focus.row * 64 + vanta_focus.card * 16 +
                           vanta_focus.tile) + (unsigned)(time(NULL) / 30) * 128u;
             sig = sig*33u + (unsigned)(viewing_recents*16 + viewing_favourites*8 + viewing_apps*4 + apps_browsing*2 + viewing_activity + viewing_search*32);
             sig = sig*33u + (unsigned)(theme_installer_active | (theme_install_result_active << 1));

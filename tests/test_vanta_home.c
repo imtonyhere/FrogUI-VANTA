@@ -34,16 +34,30 @@ int main(void) {
     f.card = 2;
     f.tile = 3;
     EQ(vanta_home_move(&f, VH_UP, 3), 1);
-    EQ(f.recent_row, 1); EQ(f.tile, 0); EQ(f.card, 2);
+    EQ(f.row, 1); EQ(f.tile, 0); EQ(f.card, 2);
+    EQ(vanta_home_move(&f, VH_UP, 3), 1);   /* on to the power button */
+    EQ(f.row, VH_ROW_POWER);
     EQ(vanta_home_move(&f, VH_UP, 3), 0);
+    EQ(vanta_home_move(&f, VH_LEFT, 3), 0);
+    EQ(vanta_home_move(&f, VH_RIGHT, 3), 0);
+    EQ(vanta_home_move(&f, VH_DOWN, 3), 1);
+    EQ(f.row, VH_ROW_RECENT); EQ(f.tile, 0); EQ(f.card, 2);
     for (int i = 0; i < 5; i++) vanta_home_move(&f, VH_RIGHT, 3);
     EQ(f.tile, 3);
     EQ(vanta_home_move(&f, VH_DOWN, 3), 1);
-    EQ(f.recent_row, 0); EQ(f.card, 2);
+    EQ(f.row, 0); EQ(f.card, 2);
 
-    /* no recent games: the row cannot be reached */
-    EQ(vanta_home_move(&f, VH_UP, 0), 0);
-    EQ(f.recent_row, 0);
+    /* no recent games: straight to the power button and back */
+    EQ(vanta_home_move(&f, VH_UP, 0), 1);
+    EQ(f.row, VH_ROW_POWER);
+    EQ(vanta_home_move(&f, VH_DOWN, 0), 1);
+    EQ(f.row, VH_ROW_CARDS); EQ(f.card, 2);
+    f.row = VH_ROW_POWER;
+    vanta_home_clamp(&f, 0);
+    EQ(f.row, VH_ROW_POWER);
+    f.row = 9;
+    vanta_home_clamp(&f, 3);
+    EQ(f.row, VH_ROW_CARDS);
     /* one game: game, All */
     vanta_home_move(&f, VH_UP, 1);
     vanta_home_move(&f, VH_RIGHT, 1);
@@ -53,12 +67,12 @@ int main(void) {
     /* stored focus that no longer fits */
     f = (VantaFocus){1, 9, 7};
     vanta_home_clamp(&f, 1);
-    EQ(f.card, 0); EQ(f.tile, 1); EQ(f.recent_row, 1);
+    EQ(f.card, 0); EQ(f.tile, 1); EQ(f.row, 1);
     vanta_home_clamp(&f, 0);
-    EQ(f.recent_row, 0); EQ(f.tile, 0);
-    f = (VantaFocus){5, -1, -4};
+    EQ(f.row, 0); EQ(f.tile, 0);
+    f = (VantaFocus){1, -1, -4};
     vanta_home_clamp(&f, 3);
-    EQ(f.recent_row, 1); EQ(f.card, 0); EQ(f.tile, 0);
+    EQ(f.row, 1); EQ(f.card, 0); EQ(f.tile, 0);
 
     /* wrapping: upper case, greedy, at most 3 lines, long words cut */
     char l[VH_NAME_LINES][VH_LINE_CAP];

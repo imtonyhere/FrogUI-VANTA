@@ -12,22 +12,34 @@ void vanta_home_clamp(VantaFocus *f, int recents) {
     if (f->card < 0 || f->card >= VH_CARDS) f->card = 0;
     if (f->tile >= tiles) f->tile = tiles - 1;
     if (f->tile < 0) f->tile = 0;
-    f->recent_row = f->recent_row && tiles;
+    if (f->row < VH_ROW_CARDS || f->row > VH_ROW_POWER ||
+        (f->row == VH_ROW_RECENT && !tiles))
+        f->row = VH_ROW_CARDS;
 }
 
 int vanta_home_move(VantaFocus *f, int key, int recents) {
     vanta_home_clamp(f, recents);
     VantaFocus before = *f;
-    int *position = f->recent_row ? &f->tile : &f->card;
-    int last = (f->recent_row ? tiles_shown(recents) : VH_CARDS) - 1;
-    if (key == VH_LEFT && *position > 0) (*position)--;
-    else if (key == VH_RIGHT && *position < last) (*position)++;
-    else if (key == VH_UP && !f->recent_row && tiles_shown(recents)) {
-        f->recent_row = 1;
-        f->tile = 0;
-    } else if (key == VH_DOWN) f->recent_row = 0;
-    return f->recent_row != before.recent_row || f->card != before.card ||
-           f->tile != before.tile;
+    int tiles = tiles_shown(recents);
+    if (f->row == VH_ROW_POWER) {
+        if (key == VH_DOWN) f->row = tiles ? VH_ROW_RECENT : VH_ROW_CARDS;
+    } else {
+        int *position = f->row == VH_ROW_RECENT ? &f->tile : &f->card;
+        int last = (f->row == VH_ROW_RECENT ? tiles : VH_CARDS) - 1;
+        if (key == VH_LEFT && *position > 0) (*position)--;
+        else if (key == VH_RIGHT && *position < last) (*position)++;
+        else if (key == VH_UP) {
+            if (f->row == VH_ROW_CARDS && tiles) {
+                f->row = VH_ROW_RECENT;
+                f->tile = 0;
+            } else {
+                f->row = VH_ROW_POWER;
+            }
+        } else if (key == VH_DOWN) {
+            f->row = VH_ROW_CARDS;
+        }
+    }
+    return f->row != before.row || f->card != before.card || f->tile != before.tile;
 }
 
 /* Copy the next word, upper-cased, into out. Returns 0 when none is left. */
