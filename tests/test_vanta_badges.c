@@ -151,8 +151,32 @@ static void extra(void) {
     text(R, "junk\nsessions x\n");
     vanta_compute(&src, &b);
     EQ(b.value[VB_CURATOR], 3);
+    /* fewer screenshots or favourites than at the reset: all left are new */
+    text(R, "favourites 10\nscreenshots 10\n");
+    src.favourites = 4;
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_CURATOR], 4);
+    EQ(b.value[VB_PHOTO], 4);
+    src.favourites = 10;
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_CURATOR], 0);
+    src.favourites = -1;
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_CURATOR], 0);
+    src.favourites = 3;
+
+    /* reset order: levels first. They cannot be written: marker untouched */
+    text(R, "favourites 1\n");
+    EQ(vanta_reset(&src, "/no/such/dir/levels"), -1);
+    vanta_compute(&src, &b);
+    EQ(b.value[VB_CURATOR], 2);
+    /* the marker cannot be written: partly reset, levels already cleared */
+    int some[VB_COUNT] = {5}, left[VB_COUNT];
+    EQ(vanta_save(L, some), 0);
     src.marker = "/no/such/dir/marker";
-    EQ(vanta_reset(&src, L), -1);
+    EQ(vanta_reset(&src, L), -2);
+    vanta_load_saved(L, left);
+    EQ(left[0], 0);
 
     for (int i = 0; i < 5; i++) unlink(shot[i]);
     snprintf(line, sizeof line, "%s/d.txt", P);

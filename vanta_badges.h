@@ -57,7 +57,8 @@ unsigned vanta_update(const VantaSources *src, const char *saved_path,
 
 /* Reset achievements: note in src->marker how far every log has got, so that
  * counting starts again from here, and clear the saved levels. The logs are
- * not touched. Returns 0 on success. */
+ * not touched. Returns 0 on success, -1 if nothing changed, -2 if only the
+ * levels were cleared. */
 int vanta_reset(const VantaSources *src, const char *saved_path);
 
 #endif

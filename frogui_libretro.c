@@ -3377,6 +3377,7 @@ static void enter_activity_view(void) {
 #define BADGES_MARKER    SDCARD_BASE "/frogui/vanta_reset.txt"
 #define BADGES_GAMES     "/tmp/vanta_games" /* counted once a power-on */
 #define BADGES_SLOTS     9                  /* 3x3 on screen */
+#define KID_SETTLE_MS    200                /* slow work waits this long */
 #define BADGES_ROWS      ((VB_COUNT + 2) / 3)
 #define BADGES_W 640
 #define BADGES_H 480
@@ -3594,8 +3595,10 @@ static void badges_free(void) {
 }
 
 static bool badges_from_home = false;
+static bool badges_keep; /* counting: its scans must not close the screen */
 
 static void badges_close(void) {
+    if (badges_keep) return;
     viewing_badges = false;
     badges_from_home = false;
     badges_free();
@@ -3676,16 +3679,12 @@ static int badges_load_art(void) {
 }
 
 static int badges_first; /* top row on screen */
+/* Completionist's count of the card waits until the screen has rested. */
+static long long badges_count_at; /* last step; 0: nothing to count */
+static unsigned badges_revision;
 
 static void enter_badges_view(void) {
-    if (badges_games_total() < 0) { /* Completionist: once a power-on */
-        int selected = selected_index, scroll = scroll_offset;
-        badges_count_games(); /* used the browser's list: read it again */
-        if (viewing_apps) scan_apps_tab();
-        else scan_directory(current_path);
-        selected_index = selected;
-        scroll_offset = scroll;
-    }
+    badges_count_at = badges_games_total() < 0 ? monotonic_ms() : 0;
     badges_check(&badges_data);
     badges_first = 0;
     badges_selected = 0;
@@ -3701,6 +3700,10 @@ static void enter_badges_view(void) {
 
 /* D-pad moves in the 3x3 grid, B goes back; every other button is ignored. */
 static void handle_badges_input(void) {
+    if (badges_count_at &&
+        (input_is_pressed(FROG_BTN_UP) || input_is_pressed(FROG_BTN_DOWN) ||
+         input_is_pressed(FROG_BTN_LEFT) || input_is_pressed(FROG_BTN_RIGHT)))
+        badges_count_at = monotonic_ms();
     if (input_was_pressed(FROG_BTN_START) && vanta_kid()) {
         kid_open();
         return;
@@ -3793,6 +3796,19 @@ static void vanta_fill(uint16_t *fb) {
 
 static void vanta_battery(uint16_t *fb);
 
+/* Every frame while the screen is up: once a power-on. */
+static void badges_tick(void) {
+    if (!badges_count_at || monotonic_ms() - badges_count_at < KID_SETTLE_MS) return;
+    badges_count_at = 0;
+    badges_keep = true;
+    badges_count_games(); /* uses the browser's list: empty under this screen */
+    badges_keep = false;
+    entry_count = 0;
+    selected_index = scroll_offset = 0; /* leaving reads the list again */
+    badges_check(&badges_data);
+    badges_revision++;
+}
+
 static void render_badges(uint16_t *fb) {
     static const int card_x[3] = {16, 152, 288}, card_y[3] = {74, 194, 314};
     char text[64];
@@ -3816,6 +3832,7 @@ static void render_badges(uint16_t *fb) {
     int zen = look_now.art >= 0 &&
               !strncmp(vanta_look_key(look_now.art), "zen", 3);
     badges_first = vanta_scroll(badges_selected / 3, badges_first, 3, BADGES_ROWS);
+    int uncounted = badges_games_total() < 0;
     for (int slot = 0; slot < BADGES_SLOTS; slot++) {
         int b = badges_first * 3 + slot;
         if (b >= VB_COUNT) break;
@@ -3825,6 +3842,7 @@ static void render_badges(uint16_t *fb) {
         badges_blit(fb, &badge_art.grid[b], 0, 0, 56, 56, x + 36, y + 8);
         badges_text(fb, vanta_name(b), x + 64, y + (zen ? 72 : 76), 15, 118, 1, BADGES_TEXT);
         if (level) snprintf(text, sizeof text, "Level %d", level);
+        else if (uncounted && b == VB_COMPLETIONIST) snprintf(text, sizeof text, "...");
         else snprintf(text, sizeof text, "Locked");
         badges_text(fb, text, x + 64, y + (zen ? 86 : 93), 13, 118, 1, BADGES_MUTED);
         badges_bar(fb, x + 16, y + 102, 96, 4, b);
@@ -3834,12 +3852,15 @@ static void render_badges(uint16_t *fb) {
     int b = badges_selected, level = badges_data.level[b];
     badges_blit(fb, &badge_art.big, 0, 0, 96, 96, 477, 86);
     badges_text(fb, vanta_name(b), 525, 198, 20, 174, 1, BADGES_TEXT);
+    int waiting = uncounted && b == VB_COMPLETIONIST;
     if (level) snprintf(text, sizeof text, "Level %d of %d", level, VB_LEVELS);
+    else if (waiting) snprintf(text, sizeof text, "...");
     else snprintf(text, sizeof text, "Not started yet");
     badges_text(fb, text, 525, 219, 13, 174, 1, BADGES_ACCENT);
     render_fill_rect(fb, 438, 236, 174, 1, BADGES_TRACK);
     badges_text(fb, vanta_counts(b), 438, 254, 13, 174, 0, BADGES_MUTED);
-    snprintf(text, sizeof text, "%ld %s", badges_data.value[b], vanta_unit(b));
+    if (waiting) snprintf(text, sizeof text, "...");
+    else snprintf(text, sizeof text, "%ld %s", badges_data.value[b], vanta_unit(b));
     badges_text(fb, text, 438, 278, 18, level < VB_LEVELS ? 108 : 174, 0, BADGES_TEXT);
     if (level < VB_LEVELS) {
         snprintf(text, sizeof text, "next: %d", vanta_goal(b, level));
@@ -5156,15 +5177,21 @@ static void media_launch(const char *item) {
     snprintf(path, sizeof path, "%s", item);
     media_remember();
     media_write_place(); /* the launcher may stop us at once */
-    if (!media_start(path)) {
-        unlink(VM_PLACE_FILE);
-        if (!launch_refused) ui_toast_show("Could not open this file");
-    } else if (media.tab == VM_BOOKS || media.tab == VM_VIDEO) { /* badges */
+    /* badges: noted before the launch, whose sync() puts it on the card */
+    long before = -1;
+    if (media.tab == VM_BOOKS || media.tab == VM_VIDEO) {
         FILE *f = fopen(BADGES_MEDIA, "a");
         if (f) {
+            if (fseek(f, 0, SEEK_END) == 0) before = ftell(f);
             fprintf(f, "%s\t%s\n", media.tab == VM_BOOKS ? "book" : "video", path);
             fclose(f);
         }
+    }
+    if (!media_start(path)) {
+        if (before >= 0 && truncate(BADGES_MEDIA, before) != 0)
+            dbg("media log: could not remove the line");
+        unlink(VM_PLACE_FILE);
+        if (!launch_refused) ui_toast_show("Could not open this file");
     }
 }
 
@@ -5448,7 +5475,6 @@ static void render_media(uint16_t *fb) {
 #define KID_CODE_COPY SDCARD_BASE "/cubegm/.vanta_pc"
 #define KID_LOCK_FILE "/tmp/vanta_lock" /* wrong tries, until power-off */
 #define KID_MIN_BRIGHTNESS 10
-#define KID_SETTLE_MS 200
 #define KID_LOOK_SETTLE_MS 150
 #define KID_CATEGORIES 5
 #define KID_ROWS 4
@@ -5464,6 +5490,7 @@ static struct {
     int from;                 /* where B goes back to */
     int about_ready, badges;
     long long moved_ms;       /* last key: slow work waits for a rest */
+    int looks_checked;        /* looks whose pictures have been looked at */
     int changing;             /* the code screen was opened by "Change code" */
     int secrets;
     char space[24];
@@ -5526,6 +5553,7 @@ static void kid_apply_look(void) {
     if (kid.pick < 0) return;
     vanta_look_set(kid.pick);
     kid.pick = -1;
+    settings_save_file();
     kid.revision++;
 }
 
@@ -5559,6 +5587,7 @@ static void kid_open(void) {
     switch_home_open = 1;
     kid.cat = kid.row = kid.in_rows = kid.code_screen = kid.about_ready = 0;
     kid.pick = -1;
+    kid.moved_ms = monotonic_ms();
     kid.revision++;
     ui_transition_start(1);
     viewing_kid = true;
@@ -5878,6 +5907,9 @@ static void kid_tick(void) {
         }
         if (kid.pick >= 0 && now - kid.moved_ms >= KID_LOOK_SETTLE_MS)
             kid_apply_look();
+        /* one look a frame, so the Theme row's key press finds them known */
+        if (now - kid.moved_ms >= KID_SETTLE_MS && kid.looks_checked < VANTA_LOOKS)
+            look_complete(kid.looks_checked++);
         return;
     }
     int red = kid.entry.red_until != 0;
@@ -6114,22 +6146,23 @@ static int pz_active(void) {
            SCREEN_WIDTH == BADGES_W && SCREEN_HEIGHT == BADGES_H;
 }
 
-/* Left list: three actions, then the header of each section. */
-static int pz_cats(int out[16]) {
-    int n = 0;
-    out[n++] = PZ_APPS;
-    out[n++] = PZ_CODE;
-    out[n++] = PZ_RESET;
-    for (int i = 0; i < SETTINGS_ROW_N && n < 16; i++)
-        if (settings_section_of(i) >= 0) out[n++] = i;
-    return n;
-}
-
 static int pz_rows(int header, int out[SETTINGS_ROW_N]) {
     int n = 0;
     for (int i = header + 1; i < SETTINGS_ROW_N && settings_rows[i].type != RT_HEADER; i++)
         if (settings_rows[i].type != RT_OPEN_APPS &&
             settings_rows[i].type != RT_CHANGE_CODE) out[n++] = i;
+    return n;
+}
+
+/* Left list: three actions, then the header of each section. */
+static int pz_cats(int out[16]) {
+    int n = 0, rows[SETTINGS_ROW_N];
+    out[n++] = PZ_APPS;
+    out[n++] = PZ_CODE;
+    out[n++] = PZ_RESET;
+    for (int i = 0; i < SETTINGS_ROW_N && n < 16; i++)
+        if (settings_section_of(i) >= 0 && pz_rows(i, rows)) /* never empty */
+            out[n++] = i;
     return n;
 }
 
@@ -6141,8 +6174,10 @@ static int pz_row_of(SRowType type) {
 
 static void pz_reset_badges(void) {
     VantaSources sources = badges_sources();
-    if (vanta_reset(&sources, BADGES_SAVED) != 0) {
-        ui_toast_show("Could not reset achievements");
+    int failed = vanta_reset(&sources, BADGES_SAVED);
+    if (failed) {
+        ui_toast_show(failed == -2 ? "Partly reset - try again"
+                                   : "Could not reset achievements");
         return;
     }
     badges_check(&badges_data);
@@ -6188,7 +6223,7 @@ static void pz_handle(void) {
         return;
     }
     int rows[SETTINGS_ROW_N], count = pz_rows(cats[pz.cat], rows);
-    if (b) {
+    if (b || !count) {
         pz.in_rows = 0;
         settings_save_file();
         settings_volume_commit_final();
@@ -6303,8 +6338,8 @@ static void render_pz(uint16_t *fb) {
         for (int s = 0; s < PZ_ROWS && pz.first_row + s < count; s++)
             pz_row_draw(fb, s, &settings_rows[rows[pz.first_row + s]],
                         pz.in_rows && pz.first_row + s == pz.row);
-        const SRow *r = &settings_rows[rows[pz.row]];
-        if (pz.in_rows && !settings_row_enabled(r))
+        const SRow *r = count ? &settings_rows[rows[pz.row]] : NULL;
+        if (r && pz.in_rows && !settings_row_enabled(r))
             library_text(fb, tr(r->type == RT_ICON_PACK
                                 ? "settings.requires_system_view"
                                 : "settings.requires_background_images"),
@@ -6346,11 +6381,28 @@ static void vanta_boot_end(void) {
     badge_img_free(&boot_name);
 }
 
+/* True when something already ran this power-on: with quick resume picoarch
+ * goes straight to the game, so the menu starts for the first time only after
+ * it. The game leaves no mark of its own (picoarch deletes last_game.txt on
+ * quitting and resume_tries once loaded), but zhijack's log, new at every
+ * power-on, notes each menu process that ended. */
+static int boot_menu_is_late(void) {
+    FILE *f = fopen(SDCARD_BASE "/cubegm/logs/zhijack.log", "r");
+    if (!f) return 0;
+    char line[512];
+    int late = 0;
+    while (!late && fgets(line, sizeof line, f))
+        late = strstr(line, "frogui exited") != NULL;
+    fclose(f);
+    return late;
+}
+
 static void vanta_boot_start(void) {
     if (access(VANTA_BOOT_FLAG, F_OK) == 0) return;
     FILE *f = fopen(VANTA_BOOT_FLAG, "w");
     if (!f) return; /* never a boot after every game */
     fclose(f);
+    if (boot_menu_is_late()) return;
     if (SCREEN_WIDTH != BADGES_W || SCREEN_HEIGHT != BADGES_H ||
         !switch_home_view() || !switch_home_vanta()) return;
     if (!boot_load(&boot_star, VANTA_ART "/boot/star.png", BOOT_STAR, BOOT_STAR) ||
@@ -7787,6 +7839,7 @@ static int settings_row_action(void) {
         selected_index = 0;
         scroll_offset = 0;
         settings_menu_active = false;
+        kid_free_art();
         save_games_tab_entries();
         ui_toast_show("File cache rebuilt");
     } else if (type == RT_RTC_TIME) {
@@ -7801,12 +7854,14 @@ static int settings_row_action(void) {
         settings_save_file();
         settings_apps_origin = true;
         settings_menu_active = false;
+        kid_free_art();
         scan_apps_tab();
     } else if (type == RT_ACTION) {
         remap_step = 0;
         remap_prev_raw = input_get_raw_state();
         remap_wizard_active = true;
         settings_menu_active = false;
+        kid_free_art();
         dbg("remap: start from settings");
     } else {
         return 0;
@@ -7818,6 +7873,7 @@ static void settings_leave(void) {
     settings_save_file();
     settings_volume_commit_final();   /* reset the live-commit debounce state */
     settings_menu_active = false;
+    kid_free_art();                   /* the Parent Zone's pictures */
     /* re-scan root so a hide-empty-folders change takes effect now */
     resolve_roms_root();
     scan_directory(ROMS_PATH);
@@ -7829,6 +7885,11 @@ static void settings_leave(void) {
 
 static void handle_settings_menu(void) {
     extern const int theme_count;
+    if (vanta_locked()) { /* never the full list without the parent code */
+        settings_rtc_edit_active = false;
+        kid_open(); /* closes it */
+        return;
+    }
     if (pz_active()) { /* the same rows, drawn and walked the VANTA way */
         pz_handle();
         return;
@@ -10507,6 +10568,7 @@ void retro_run(void) {
     if (viewing_library) library_tick();
     if (viewing_media) media_tick();
     if (viewing_kid) kid_tick();
+    if (viewing_badges) badges_tick();
     if (switch_home_view()) parent_unlocked = false; /* locked again */
     if (vanta_missing_notice && !ui_toast_frames) { /* after any start-up message */
         ui_toast_show("VANTA pictures missing - using standard home");
@@ -10749,7 +10811,7 @@ void retro_run(void) {
         if (viewing_media)
             sig = sig*33u + media.revision + (unsigned)(time(NULL) / 30) * 65536u;
         if (viewing_badges) /* battery: redraw each minute */
-            sig = sig*33u + (unsigned)(1 + badges_selected) +
+            sig = sig*33u + (unsigned)(1 + badges_selected) + badges_revision * 977u +
                   (unsigned)(time(NULL) / 60) * 16u;
         /* Include modal state in the presentation signature.  Without this,
          * B correctly cancelled USB mode but the compositor skipped the next

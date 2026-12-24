@@ -275,7 +275,11 @@ static void count_media(const char *path, long skip, VantaBadges *out) {
     fclose(f);
 }
 
-static long beyond(long now, long then) { return now > then ? now - then : 0; }
+/* How many since the reset. Fewer than then: some were deleted, so all that
+ * are left are new (like a shortened log). */
+static long beyond(long now, long then) {
+    return now >= then ? now - then : now > 0 ? now : 0;
+}
 
 /* Badge Hunter is earned from the other badges' levels. */
 static void hunter(VantaBadges *out) {
@@ -436,21 +440,25 @@ int vanta_reset(const VantaSources *src, const char *saved_path) {
     if (!src->marker ||
         snprintf(tmp, sizeof tmp, "%s.tmp", src->marker) >= (int)sizeof tmp)
         return -1;
+    /* Levels first: if the marker then fails, they are earned again from the
+     * logs and nothing is lost. */
+    int zero[VB_COUNT] = {0};
+    if (vanta_save(saved_path, zero) != 0) return -1;
+    memset(unsaved, 0, sizeof unsaved);
     FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
-    int ok = fprintf(f, "sessions %ld\nmedia %ld\nfavourites %d\nscreenshots %ld\n",
+    int ok = f != NULL;
+    if (f) {
+        ok = fprintf(f, "sessions %ld\nmedia %ld\nfavourites %d\nscreenshots %ld\n",
                      count_lines(src->sessions), count_lines(src->media),
                      src->favourites > 0 ? src->favourites : 0,
                      count_screenshots(src->screenshots)) > 0;
-    if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = 0;
-    if (fclose(f) != 0) ok = 0;
-    if (!ok || rename(tmp, src->marker) != 0) {
-        unlink(tmp);
-        return -1;
+        if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = 0;
+        if (fclose(f) != 0) ok = 0;
     }
-    memset(unsaved, 0, sizeof unsaved);
-    int zero[VB_COUNT] = {0};
-    return vanta_save(saved_path, zero);
+    if (ok && rename(tmp, src->marker) != 0) ok = 0;
+    if (!ok) unlink(tmp);
+    sync();
+    return ok ? 0 : -2;
 }
 
 unsigned vanta_update(const VantaSources *src, const char *saved_path,
