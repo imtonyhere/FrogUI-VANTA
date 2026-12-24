@@ -11,20 +11,20 @@ static const char *const themes[VANTA_THEMES] = {
 /* Grouped by theme, each theme's default colour first. */
 static const struct { const char *key, *name; int theme; } looks[VANTA_LOOKS] = {
     {"midnight", "Midnight", 0}, {"arcade", "Night Arcade", 0},
-    {"temple", "Temple", 0}, {"forest", "Forest", 0},
+    {"temple", "Temple Gold", 0}, {"forest", "Forest Mist", 0},
     {"daylight", "Daylight", 0},
     {"candy", "Strawberry", 1}, {"candy_mint", "Mint Chip", 1},
     {"candy_blue", "Blueberry", 1}, {"candy_lemon", "Lemon Drop", 1},
     {"cyber", "Neon Cyan", 2}, {"cyber_toxic", "Toxic", 2},
-    {"cyber_amber", "Amber", 2}, {"cyber_synth", "Synthwave", 2},
+    {"cyber_amber", "Amber Terminal", 2}, {"cyber_synth", "Synth Magenta", 2},
     {"witch", "Moth Gold", 3}, {"witch_blood", "Blood Moon", 3},
-    {"witch_silver", "Silver", 3}, {"witch_herb", "Herbal", 3},
+    {"witch_silver", "Silver Moon", 3}, {"witch_herb", "Herbarium", 3},
     {"line", "Pale", 4}, {"line_electric", "Electric", 4},
-    {"line_night", "Night", 4},
+    {"line_night", "Night Field", 4},
     {"zen", "Morning Sand", 5}, {"zen_autumn", "Autumn", 5},
-    {"zen_moon", "Moonlit", 5}, {"zen_snow", "Snow", 5},
-    {"vhs", "Coast Sunset", 6}, {"vhs_city", "City", 6},
-    {"vhs_day", "Daytime", 6}, {"vhs_drive", "Night Drive", 6}
+    {"zen_moon", "Moon Garden", 5}, {"zen_snow", "First Snow", 5},
+    {"vhs", "Coast Sunset", 6}, {"vhs_city", "Neon City", 6},
+    {"vhs_day", "Summer Tape", 6}, {"vhs_drive", "Midnight Drive", 6}
 };
 
 static int valid(int look) {
@@ -143,9 +143,10 @@ int vanta_look_parse(const char *json, VantaLook *look) {
 }
 
 int vanta_look_load(const char *path, VantaLook *look) {
-    char text[2048];
+    char text[8192];
     FILE *f = fopen(path, "r");
     size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0;
+    if (f && n == sizeof text - 1 && fgetc(f) != EOF) n = 0; /* too large */
     if (f) fclose(f);
     text[n] = '\0';
     return vanta_look_parse(text, look);

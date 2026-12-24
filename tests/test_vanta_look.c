@@ -67,6 +67,19 @@ int main(void) {
     assert(vanta_look_load("/tmp/t_look.json", &k) == 1 && k.accent == 0x22e6e6);
     unlink("/tmp/t_look.json");
 
+    /* a 5 KB file is read whole; one over 8 KB is refused */
+    for (int size = 5000; size <= 9000; size += 4000) {
+        f = fopen("/tmp/t_look.json", "w");
+        fputs("{", f);
+        for (int i = 0; i < size; i++) fputc(' ', f);
+        fputs("\"accent\": \"#22e6e6\"}", f);
+        fclose(f);
+        assert(vanta_look_load("/tmp/t_look.json", &k) == (size < 8000));
+    }
+    unlink("/tmp/t_look.json");
+    assert(!strcmp(vanta_look_name(at("forest")), "Forest Mist"));
+    assert(!strcmp(vanta_look_name(at("zen_snow")), "First Snow"));
+
     /* names */
     assert(VANTA_LOOKS == 28);
     for (int i = 0; i < VANTA_LOOKS; i++) {
@@ -82,7 +95,7 @@ int main(void) {
     assert(!strcmp(vanta_theme_name(4), "Line Field") && !strcmp(vanta_theme_name(99), "Glass"));
     assert(!strcmp(vanta_look_name(0), "Midnight"));
     assert(!strcmp(vanta_look_name(at("candy_mint")), "Mint Chip"));
-    assert(!strcmp(vanta_look_name(at("vhs_drive")), "Night Drive"));
+    assert(!strcmp(vanta_look_name(at("vhs_drive")), "Midnight Drive"));
 
     /* everything installed: themes go round and land on the default colour */
     const char *all = "";
