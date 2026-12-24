@@ -45,6 +45,7 @@
 #include "core_override.h"
 #include "ext_filter.h"
 #include "common/i18n.h"
+#include "vanta_badges.h"
 
 #define SDCARD_BASE  "/mnt/sdcard"
 #define PORT_ERROR_FILE SDCARD_BASE "/cubegm/port_error.txt"
@@ -488,6 +489,11 @@ static long activity_runs[128];
 static time_t activity_last[128];
 static int activity_has_dates = 0;
 static int activity_count = 0;
+/* VANTA: Badges screen */
+static bool viewing_badges = false;
+static int badges_selected = 0;
+static VantaBadges badges_data;
+static int apps_tab_selected; /* tentative: defined with the tab state below */
 static char selected_marquee_key[MAX_PATH_LEN];
 static int selected_marquee_offset;
 static unsigned selected_marquee_tick;
@@ -531,6 +537,9 @@ static char port_error_files[6][128];
 static int port_error_file_count = 0;
 static Thumbnail port_error_qr;
 static void ui_toast_show(const char *text);
+static void ui_menu_tick(void);
+static void scan_apps_tab(void);
+int frogui_battery_pct(void);
 static void ui_transition_start(int direction);
 static void home_slide_start(int dir);
 static bool home_slide_active(void);
@@ -631,7 +640,7 @@ static void input_log_start(void) {
 
 static void input_log_activation(void) {
     char details[1200];
-    const char *view = viewing_search ? "search" : viewing_activity ? "activity" :
+    const char *view = viewing_search ? "search" : viewing_activity ? "activity" : viewing_badges ? "badges" :
         viewing_favourites ? "favourites" : viewing_recents ? "recents" :
         viewing_apps ? "apps" : apps_browsing ? "apps-browsing" : "games";
     const char *name = selected_index >= 0 && selected_index < entry_count
@@ -2754,6 +2763,7 @@ done:
     viewing_favourites = false;
     viewing_apps = false;
     viewing_activity = false;
+    viewing_badges = false;
     selected_index = 0;
     scroll_offset  = 0;
 }
@@ -3251,6 +3261,289 @@ static void enter_activity_view(void) {
     selected_index = 0; scroll_offset = 0;
 }
 
+/* ---- VANTA Badges screen ------------------------------------------------ */
+#define BADGES_ART       SDCARD_BASE "/frogui/res/badges"
+#define BADGES_SESSIONS  SDCARD_BASE "/frogui/play_sessions.txt"
+#define BADGES_VISITS    SDCARD_BASE "/frogui/vanta_visits.txt"
+#define BADGES_SAVED     SDCARD_BASE "/frogui/vanta_badges.txt"
+#define BADGES_W 640
+#define BADGES_H 480
+#define BADGES_565(r, g, b) ((uint16_t)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
+#define BADGES_TEXT   BADGES_565(0xf0, 0xf3, 0xf7)
+#define BADGES_MUTED  BADGES_565(0xb2, 0xba, 0xc6)
+#define BADGES_ACCENT BADGES_565(0x96, 0xd2, 0xff)
+#define BADGES_TRACK  BADGES_565(0x3a, 0x44, 0x58)
+
+typedef struct { int w, h; uint16_t *px; uint8_t *a; } BadgeImg; /* a NULL = opaque */
+
+/* Loaded when the screen opens, freed when it closes. */
+static struct {
+    BadgeImg bg, sel[VB_COUNT], grid[VB_COUNT], big[VB_COUNT], mini;
+} badge_art;
+
+/* Compute levels, keep the saved record, and announce anything new. */
+static void badges_check(VantaBadges *out) {
+    unsigned gained = vanta_update(BADGES_SESSIONS, BADGES_VISITS, BADGES_SAVED,
+                                   favorites_get_count(), out);
+    if (!gained) return;
+    int count = 0, last = 0;
+    for (int b = 0; b < VB_COUNT; b++)
+        if (gained & (1u << b)) { count++; last = b; }
+    char message[96];
+    if (count == 1)
+        snprintf(message, sizeof message, "New badge: %s level %d",
+                 vanta_name(last), out->level[last]);
+    else
+        snprintf(message, sizeof message, "New badges: %d", count);
+    ui_toast_show(message);
+}
+
+static void badge_img_free(BadgeImg *img) {
+    free(img->px);
+    free(img->a);
+    memset(img, 0, sizeof *img);
+}
+
+static void badges_free(void) {
+    badge_img_free(&badge_art.bg);
+    badge_img_free(&badge_art.mini);
+    for (int b = 0; b < VB_COUNT; b++) {
+        badge_img_free(&badge_art.sel[b]);
+        badge_img_free(&badge_art.grid[b]);
+        badge_img_free(&badge_art.big[b]);
+    }
+}
+
+/* Convert a w x h piece of a decoded RGBA picture to RGB565 (+ alpha). */
+static int badge_img_cut(BadgeImg *img, const unsigned char *rgba, int sw, int sh,
+                         int x, int y, int w, int h, int alpha) {
+    if (!rgba || x + w > sw || y + h > sh) return 0;
+    img->px = malloc((size_t)w * h * sizeof *img->px);
+    img->a = alpha ? malloc((size_t)w * h) : NULL;
+    if (!img->px || (alpha && !img->a)) return 0;
+    img->w = w;
+    img->h = h;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            const unsigned char *p = rgba + ((size_t)(y + j) * sw + x + i) * 4;
+            img->px[j * w + i] = BADGES_565(p[0], p[1], p[2]);
+            if (alpha) img->a[j * w + i] = p[3];
+        }
+    return 1;
+}
+
+static int badge_img_load(BadgeImg *img, const char *name, int w, int h, int alpha) {
+    char path[256];
+    int sw = 0, sh = 0, channels;
+    snprintf(path, sizeof path, BADGES_ART "/%s", name);
+    unsigned char *rgba = stbi_load(path, &sw, &sh, &channels, 4);
+    int ok = badge_img_cut(img, rgba, sw, sh, 0, 0, w, h, alpha);
+    if (rgba) stbi_image_free(rgba);
+    return ok;
+}
+
+/* Keep only the one icon per badge that is on show; the sheet is dropped at
+ * once (the 96 px sheet is several MB when decoded). */
+static int badge_icons_load(BadgeImg *out, const char *name, int size) {
+    char path[256];
+    int sw = 0, sh = 0, channels, ok = 1;
+    snprintf(path, sizeof path, BADGES_ART "/%s", name);
+    unsigned char *rgba = stbi_load(path, &sw, &sh, &channels, 4);
+    for (int b = 0; b < VB_COUNT && ok; b++) {
+        int level = badges_data.level[b];
+        ok = badge_img_cut(&out[b], rgba, sw, sh,
+                           (level ? level - 1 : 0) * size,
+                           (level ? b : b + VB_COUNT) * size, size, size, 1);
+    }
+    if (rgba) stbi_image_free(rgba);
+    return ok;
+}
+
+static int badges_load_art(void) {
+    int ok = badge_img_load(&badge_art.bg, "bg.png", BADGES_W, BADGES_H, 0) &&
+             badge_img_load(&badge_art.mini, "icons26.png", VB_LEVELS * 26,
+                            VB_COUNT * 2 * 26, 1) &&
+             badge_icons_load(badge_art.grid, "icons56.png", 56) &&
+             badge_icons_load(badge_art.big, "icons96.png", 96);
+    for (int b = 0; b < VB_COUNT && ok; b++) {
+        char name[16];
+        snprintf(name, sizeof name, "sel%d.png", b);
+        ok = badge_img_load(&badge_art.sel[b], name, 132, 116, 0);
+    }
+    if (!ok) badges_free();
+    return ok;
+}
+
+static void enter_badges_view(void) {
+    badges_check(&badges_data);
+    if (!badges_load_art()) {
+        ui_toast_show("Badge pictures could not be loaded");
+        return;
+    }
+    apps_tab_selected = selected_index;
+    entry_count = 0;
+    selected_index = scroll_offset = 0;
+    badges_selected = 0;
+    viewing_badges = true; viewing_apps = false; apps_browsing = false;
+}
+
+static void leave_badges_view(void) {
+    viewing_badges = false;
+    badges_free();
+    scan_apps_tab();
+}
+
+/* D-pad moves in the 3x3 grid, B goes back; every other button is ignored. */
+static void handle_badges_input(void) {
+    int col = badges_selected % 3, row = badges_selected / 3;
+    if (input_was_pressed(FROG_BTN_B)) {
+        ui_transition_start(-1);
+        leave_badges_view();
+        return;
+    }
+    if (input_repeat(FROG_BTN_LEFT) && col > 0) col--;
+    if (input_repeat(FROG_BTN_RIGHT) && col < 2) col++;
+    if (input_repeat(FROG_BTN_UP) && row > 0) row--;
+    if (input_repeat(FROG_BTN_DOWN) && row < 2) row++;
+    if (row * 3 + col != badges_selected) {
+        badges_selected = row * 3 + col;
+        ui_menu_tick();
+    }
+}
+
+static void badges_blit(uint16_t *fb, const BadgeImg *img, int sx, int sy,
+                        int w, int h, int x, int y) {
+    if (!img->px) return;
+    for (int j = 0; j < h; j++) {
+        uint16_t *dst = fb + (size_t)(y + j) * SCREEN_WIDTH + x;
+        size_t src = (size_t)(sy + j) * img->w + sx;
+        if (!img->a) {
+            memcpy(dst, img->px + src, (size_t)w * sizeof *dst);
+            continue;
+        }
+        for (int i = 0; i < w; i++) {
+            unsigned a = img->a[src + i];
+            if (!a) continue;
+            unsigned c = img->px[src + i], d = dst[i];
+            dst[i] = (uint16_t)
+                (((((c >> 11) * a + (d >> 11) * (255 - a)) / 255) << 11) |
+                 (((((c >> 5) & 63) * a + ((d >> 5) & 63) * (255 - a)) / 255) << 5) |
+                  (((c & 31) * a + (d & 31) * (255 - a)) / 255));
+        }
+    }
+}
+
+/* Text about px high, centred on cy. align: 0 from x, 1 around x, 2 up to x.
+ * Shrinks to fit max_w, then clips. */
+static void badges_text(uint16_t *fb, const char *text, int x, int cy, int px,
+                        int max_w, int align, uint16_t color) {
+    int percent = px * 100 / font_get_size();
+    if (percent > 100) percent = 100;
+    if (percent < 50) percent = 50;
+    font_set_render_scale(percent);
+    int w = font_measure_text(text);
+    while (w > max_w && percent > 50) {
+        percent -= 4;
+        font_set_render_scale(percent);
+        w = font_measure_text(text);
+    }
+    int shown = w > max_w ? max_w : w;
+    int left = align == 1 ? x - shown / 2 : align == 2 ? x - shown : x;
+    int baseline, cap;
+    font_cap_metrics(&baseline, &cap);
+    font_draw_text_clipped(fb, SCREEN_WIDTH, SCREEN_HEIGHT, left,
+                           cy - (baseline - cap / 2), text, color,
+                           left, 0, shown + 1, SCREEN_HEIGHT);
+    font_set_render_scale(100);
+}
+
+static void badges_bar(uint16_t *fb, int x, int y, int w, int h, int badge) {
+    int level = badges_data.level[badge];
+    long prev = level ? vanta_goal(badge, level - 1) : 0;
+    long done = badges_data.value[badge] - prev, fill = w;
+    if (level < VB_LEVELS) {
+        long span = vanta_goal(badge, level) - prev;
+        fill = done <= 0 ? 0 : done >= span ? w : done * w / span;
+        if (fill > 0 && fill < h) fill = h;
+    }
+    render_rounded_rect(fb, x, y, w, h, h / 2, BADGES_TRACK);
+    if (fill > 0) render_rounded_rect(fb, x, y, (int)fill, h, h / 2, BADGES_ACCENT);
+}
+
+static void render_badges(uint16_t *fb) {
+    static const int card_x[3] = {16, 152, 288}, card_y[3] = {74, 194, 314};
+    char text[64];
+    if (!badge_art.bg.px) return;
+    badges_blit(fb, &badge_art.bg, 0, 0, BADGES_W, BADGES_H, 0, 0);
+
+    /* header: back chevron, title, total, clock, battery */
+    for (int i = 0; i <= 6; i++) {
+        render_fill_rect(fb, 24 - i, 32 - 6 + i, 2, 1, BADGES_MUTED);
+        render_fill_rect(fb, 18 + i, 32 + i, 2, 1, BADGES_MUTED);
+    }
+    badges_text(fb, "Badges", 40, 32, 22, 300, 0, BADGES_TEXT);
+    int earned = 0;
+    for (int b = 0; b < VB_COUNT; b++) earned += badges_data.level[b];
+    snprintf(text, sizeof text, "%d of %d earned", earned, VB_COUNT * VB_LEVELS);
+    badges_text(fb, text, 40, 58, 13, 300, 0, BADGES_MUTED);
+    {
+        time_t now = time(NULL);
+        struct tm tmv;
+        int right = SCREEN_WIDTH - PADDING - UI_S(29) - 14;
+        localtime_r(&now, &tmv);
+        strftime(text, sizeof text, "%H:%M", &tmv);
+        badges_text(fb, text, right, 24, 26, 120, 2, BADGES_TEXT);
+        strftime(text, sizeof text, "%a, %b %d", &tmv);
+        badges_text(fb, text, right, 46, 13, 120, 2, BADGES_MUTED);
+        render_battery_colors(fb, frogui_battery_pct(), BADGES_565(8, 12, 20),
+                              BADGES_TEXT);
+    }
+
+    for (int b = 0; b < VB_COUNT; b++) {
+        int x = card_x[b % 3], y = card_y[b / 3], level = badges_data.level[b];
+        if (b == badges_selected)
+            badges_blit(fb, &badge_art.sel[b], 0, 0, 132, 116, x - 2, y - 2);
+        badges_blit(fb, &badge_art.grid[b], 0, 0, 56, 56, x + 36, y + 8);
+        badges_text(fb, vanta_name(b), x + 64, y + 76, 15, 118, 1, BADGES_TEXT);
+        if (level) snprintf(text, sizeof text, "Level %d", level);
+        else snprintf(text, sizeof text, "Locked");
+        badges_text(fb, text, x + 64, y + 93, 13, 118, 1, BADGES_MUTED);
+        badges_bar(fb, x + 16, y + 102, 96, 4, b);
+    }
+
+    /* details panel: 426..624 x 74..428 */
+    int b = badges_selected, level = badges_data.level[b];
+    badges_blit(fb, &badge_art.big[b], 0, 0, 96, 96, 477, 86);
+    badges_text(fb, vanta_name(b), 525, 198, 20, 174, 1, BADGES_TEXT);
+    if (level) snprintf(text, sizeof text, "Level %d of %d", level, VB_LEVELS);
+    else snprintf(text, sizeof text, "Not started yet");
+    badges_text(fb, text, 525, 219, 13, 174, 1, BADGES_ACCENT);
+    render_fill_rect(fb, 438, 236, 174, 1, BADGES_TRACK);
+    badges_text(fb, vanta_counts(b), 438, 254, 13, 174, 0, BADGES_MUTED);
+    snprintf(text, sizeof text, "%ld %s", badges_data.value[b], vanta_unit(b));
+    badges_text(fb, text, 438, 278, 18, level < VB_LEVELS ? 108 : 174, 0, BADGES_TEXT);
+    if (level < VB_LEVELS) {
+        snprintf(text, sizeof text, "next: %d", vanta_goal(b, level));
+        badges_text(fb, text, 612, 280, 13, 60, 2, BADGES_MUTED);
+        badges_bar(fb, 438, 296, 174, 6, b);
+    }
+    badges_text(fb, "ALL LEVELS", 438, 326, 13, 174, 0, BADGES_MUTED);
+    for (int i = 0; i < VB_LEVELS; i++) {
+        int x = 452 + (i % 5) * 30, y = 340 + (i / 5) * 30;
+        badges_blit(fb, &badge_art.mini, i * 26,
+                    (i < level ? b : b + VB_COUNT) * 26, 26, 26, x, y);
+        if (i == level - 1)   /* ring round the current level */
+            for (int dy = -16; dy < 16; dy++)
+                for (int dx = -16; dx < 16; dx++) {
+                    /* doubled coordinates, so the centre sits between pixels */
+                    int d = (2 * dx + 1) * (2 * dx + 1) + (2 * dy + 1) * (2 * dy + 1);
+                    if (d >= 28 * 28 && d <= 31 * 31)
+                        render_fill_rect(fb, x + 13 + dx, y + 13 + dy, 1, 1,
+                                         BADGES_ACCENT);
+                }
+    }
+}
+
 static void render_activity_graph(uint16_t *fb) {
     if (!fb || activity_count <= 0) return;
     int gx = SCREEN_WIDTH * 57 / 100;
@@ -3410,6 +3703,7 @@ static int games_tab_entry_count = 0;
 typedef struct { const char *key; const char *label_key; const char *label_en; const char *folder_a; const char *folder_b; const char *bin; } AppEntry;
 static const AppEntry app_defs[] = {
     {"activity", "app.activity", "Activity Tracker", NULL, NULL, NULL},
+    {"badges", NULL, "Badges", NULL, NULL, NULL},
     {"frogshell", "app.frogshell", "FrogShell", NULL, NULL, FROGSHELL_CORE},
     {"froggythemes", "app.froggythemes", "FroggyThemes", NULL, NULL, FROGGYTHEMES_BIN},
     {"usbmode", "app.usb_mode", "USB mode", NULL, NULL, USB_MODE_BIN},
@@ -3478,6 +3772,10 @@ static void scan_apps_tab(void) {
             !strcasecmp(tf_device, "SF3000")) continue;
         if (!app_defs[i].bin && !strcmp(app_defs[i].key, "activity")) {
             if (access("/mnt/sdcard/frogui/playtime.txt", R_OK) != 0) continue;
+        } else if (!strcmp(app_defs[i].key, "badges")) {
+            /* The screen is drawn for the 640x480 panel and needs its art. */
+            if (SCREEN_WIDTH != BADGES_W || SCREEN_HEIGHT != BADGES_H ||
+                access(BADGES_ART "/bg.png", R_OK) != 0) continue;
         } else if (app_defs[i].bin) {
             if (access(app_defs[i].bin, X_OK) != 0) continue;
         } else if (!app_folder_path(i, path, sizeof path)) continue;
@@ -3493,6 +3791,7 @@ static void scan_apps_tab(void) {
     }
     viewing_apps = true;
     viewing_activity = false;
+    viewing_badges = false;
     apps_browsing = false;
     viewing_recents = false;
     viewing_favourites = false;
@@ -3547,7 +3846,7 @@ static int main_tab_active(void) {
     if (settings_menu_active) return MAIN_TAB_SETTINGS;
     if (settings_apps_origin) return MAIN_TAB_SETTINGS;
     if (viewing_recents) return MAIN_TAB_RECENTS;
-    if (viewing_apps || apps_browsing || viewing_activity) return MAIN_TAB_APPS;
+    if (viewing_apps || apps_browsing || viewing_activity || viewing_badges) return MAIN_TAB_APPS;
     return MAIN_TAB_GAMES;
 }
 
@@ -3576,6 +3875,7 @@ static void switch_main_tab(int target) {
         viewing_apps = false;
         apps_browsing = false;
         viewing_activity = false;
+        viewing_badges = false;
         viewing_favourites = false;
         viewing_search = false;
         enter_recents_view();
@@ -3591,6 +3891,7 @@ static void switch_main_tab(int target) {
         viewing_apps = false;
         apps_browsing = false;
         viewing_activity = false;
+        viewing_badges = false;
         viewing_search = false;
         switch_home_open = render_theme_current()->home_layout != RENDER_HOME_DEFAULT;
         strncpy(current_path, ROMS_PATH, MAX_PATH_LEN - 1);
@@ -4573,14 +4874,15 @@ static bool browser_grid_view(void) {
     return theme->grid_columns > 0 && theme->grid_rows > 0 &&
            strcmp(current_path, ROMS_PATH) != 0 &&
            !settings_menu_active && !viewing_recents && !viewing_favourites &&
-           !viewing_apps && !apps_browsing && !viewing_search && !viewing_activity;
+           !viewing_apps && !apps_browsing && !viewing_search && !viewing_activity &&
+           !viewing_badges;
 }
 
 static bool switch_home_view(void) {
     return switch_home_open &&
            render_theme_current()->home_layout != RENDER_HOME_DEFAULT &&
            !settings_menu_active && !viewing_recents && !viewing_favourites &&
-           !viewing_apps && !apps_browsing && !viewing_activity && !viewing_search &&
+           !viewing_apps && !apps_browsing && !viewing_activity && !viewing_badges && !viewing_search &&
            !viewing_info &&
            strcmp(current_path, ROMS_PATH) == 0;
 }
@@ -4811,7 +5113,7 @@ static void render_switch_info(uint16_t *fb) {
 }
 
 static bool menu_pill_view(void) {
-    return !settings_menu_active && !viewing_activity && !viewing_info &&
+    return !settings_menu_active && !viewing_activity && !viewing_badges && !viewing_info &&
            !(viewing_recents && settings_game_switcher) &&
            !horizontal_system_view() && !icon_system_view();
 }
@@ -5663,6 +5965,11 @@ static void handle_input(void) {
         return;
     }
 
+    if (viewing_badges) {
+        handle_badges_input();
+        return;
+    }
+
     /* Shoulder tab switching is part of FrogUI's built-in themes, not imported
      * MuOS carousel schemes. */
     {
@@ -5947,6 +6254,9 @@ static void handle_input(void) {
             if (app_index >= 0 && !strcmp(app_defs[app_index].key, "activity")) {
                 ui_transition_start(1);
                 enter_activity_view();
+            } else if (app_index >= 0 && !strcmp(app_defs[app_index].key, "badges")) {
+                ui_transition_start(1);
+                enter_badges_view();
             } else if (app_index >= 0 && !strcmp(app_defs[app_index].key, "shutdown")) {
                 request_builtin_launch(SHUTDOWN_BIN);
             } else if (app_index >= 0 && !strcmp(app_defs[app_index].key, "reboot")) {
@@ -6555,6 +6865,9 @@ void retro_init(void) {
     free_thumbnail(&port_error_qr);
     port_error_load();
     shutdown_requested = false;
+    /* FrogUI restarts after every game, so this also covers "back from a game". */
+    viewing_badges = false;
+    badges_check(&badges_data);
     dbg("retro_init complete");
 }
 
@@ -6585,6 +6898,7 @@ void retro_deinit(void) {
     free(games_tab_entries); games_tab_entries = NULL;
     games_tab_entry_count = 0;
     free_thumbnail(&port_error_qr);
+    badges_free();
     free(entries);     entries = NULL;
     entry_count = entry_capacity = 0;
 }
@@ -7084,6 +7398,7 @@ void retro_run(void) {
     int old_core_picker_scroll = core_picker_scroll;
     bool old_recents = viewing_recents, old_favourites = viewing_favourites;
     bool old_apps = viewing_apps, old_activity = viewing_activity;
+    bool old_badges = viewing_badges;
     bool old_search = viewing_search, old_info = viewing_info;
     bool old_pill_view = menu_pill_view();
     char old_path[MAX_PATH_LEN];
@@ -7092,7 +7407,7 @@ void retro_run(void) {
     handle_input();
     RenderThemeScreen theme_screen = (settings_menu_active || viewing_info) ? RENDER_SCREEN_SETTINGS :
         viewing_recents ? RENDER_SCREEN_RECENTS :
-        (viewing_apps || apps_browsing || viewing_activity) ? RENDER_SCREEN_APPS :
+        (viewing_apps || apps_browsing || viewing_activity || viewing_badges) ? RENDER_SCREEN_APPS :
         switch_home_view() && !switch_home_vertical() ? RENDER_SCREEN_HOME :
         RENDER_SCREEN_BROWSER;
     render_theme_set_screen(theme_screen);
@@ -7101,6 +7416,7 @@ void retro_run(void) {
                      old_recents == viewing_recents &&
                      old_favourites == viewing_favourites &&
                      old_apps == viewing_apps && old_activity == viewing_activity &&
+                     old_badges == viewing_badges &&
                      old_search == viewing_search && old_info == viewing_info &&
                      strcmp(old_path, current_path) == 0;
     if (!menu_pill_view()) {
@@ -7311,6 +7627,9 @@ void retro_run(void) {
         sig = sig*33u + (unsigned)ui_toast_frames;
         sig = sig*33u + (unsigned)view_transition_frame;
         sig = sig*33u + (unsigned)home_slide_frame;
+        if (viewing_badges) /* clock in the header: redraw each minute */
+            sig = sig*33u + (unsigned)(1 + badges_selected) +
+                  (unsigned)(time(NULL) / 60) * 16u;
         /* Include modal state in the presentation signature.  Without this,
          * B correctly cancelled USB mode but the compositor skipped the next
          * frame, leaving the old "USB MTP READY" framebuffer on screen until
@@ -7403,6 +7722,8 @@ void retro_run(void) {
         render_core_picker(selected_pill_y);
     } else if (remap_wizard_active) {
         render_remap_wizard();
+    } else if (viewing_badges) {
+        render_badges(framebuffer);
     } else if (viewing_info) {
         render_switch_info(framebuffer);
     } else if (theme_installer_active) {
