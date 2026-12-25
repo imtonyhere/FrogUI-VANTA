@@ -46,6 +46,10 @@ int font_measure_text(const char *text, ...);
 // cap_height (pixel height of capitals = the visible ink band).
 void font_cap_metrics(int *baseline_out, int *cap_height_out);
 
+/* A theme's own face (0 or 1) for Latin text, read from path on first use;
+ * which -1 goes back to the UI font. Glyphs it lacks come from the others. */
+void font_theme_face(int which, const char *path);
+
 // Get font character width/height - scale with UI_SCALE
 #ifndef UI_SCALE
 #define UI_SCALE 100

@@ -81,7 +81,7 @@ int main(void) {
     assert(!strcmp(vanta_look_name(at("zen_snow")), "First Snow"));
 
     /* names */
-    assert(VANTA_LOOKS == 28);
+    assert(VANTA_LOOKS == 29);
     for (int i = 0; i < VANTA_LOOKS; i++) {
         assert(vanta_look_index(vanta_look_key(i)) == i);
         /* grouped by theme */
@@ -101,8 +101,8 @@ int main(void) {
     const char *all = "";
     int now = 0;
     static const char *defaults[] = {"candy", "cyber", "witch", "line", "zen", "vhs",
-                                     "midnight"};
-    for (int i = 0; i < 7; i++) {
+                                     "pulse", "midnight"};
+    for (int i = 0; i < 8; i++) {
         now = vanta_look_next_theme(now, 1, without, (void *)all);
         assert(now == at(defaults[i]));
     }

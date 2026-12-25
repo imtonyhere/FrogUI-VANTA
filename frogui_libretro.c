@@ -50,6 +50,7 @@
 #include "vanta_home.h"
 #include "vanta_library.h"
 #include "vanta_look.h"
+#include "pulse_draw.h"
 #include "vanta_media.h"
 #include "vanta_parent.h"
 
@@ -615,6 +616,17 @@ int frogui_battery_pct(void);
 static void ui_transition_start(int direction);
 static void home_slide_start(int dir);
 static bool home_slide_active(void);
+/* PULSE (pulse_screens.inc) */
+static int pulse_on(void);
+static unsigned pulse_sig(void);
+static int pulse_take_pending(long long moved_ms);
+static void render_pulse_home(uint16_t *fb);
+static void handle_pulse_home(void);
+static void render_pulse_library(uint16_t *fb);
+static void render_pulse_badges(uint16_t *fb);
+static void pulse_home_free(void);
+static void pulse_free_grid(void);
+static void pulse_release(void);
 static void system_labels_refresh(void);
 #define SYSTEM_CAROUSEL_FRAMES 12
 static int system_carousel_frame = SYSTEM_CAROUSEL_FRAMES + 1;
@@ -3724,12 +3736,22 @@ static void handle_badges_input(void) {
         }
         return;
     }
-    if (input_repeat(FROG_BTN_LEFT) && col > 0) col--;
-    if (input_repeat(FROG_BTN_RIGHT) && col < 2) col++;
-    if (input_repeat(FROG_BTN_UP) && row > 0) row--;
-    if (input_repeat(FROG_BTN_DOWN) && row < BADGES_ROWS - 1) row++;
-    if (row * 3 + col != badges_selected) {
-        badges_selected = row * 3 + col;
+    int next = row * 3 + col;
+    if (pulse_on()) { /* the honeycomb: rows of 6, 6 and 3 */
+        int key = input_repeat(FROG_BTN_LEFT) ? PULSE_LEFT :
+                  input_repeat(FROG_BTN_RIGHT) ? PULSE_RIGHT :
+                  input_repeat(FROG_BTN_UP) ? PULSE_UP :
+                  input_repeat(FROG_BTN_DOWN) ? PULSE_DOWN : -1;
+        if (key >= 0) next = pulse_badge_move(badges_selected, key, VB_COUNT);
+    } else {
+        if (input_repeat(FROG_BTN_LEFT) && col > 0) col--;
+        if (input_repeat(FROG_BTN_RIGHT) && col < 2) col++;
+        if (input_repeat(FROG_BTN_UP) && row > 0) row--;
+        if (input_repeat(FROG_BTN_DOWN) && row < BADGES_ROWS - 1) row++;
+        next = row * 3 + col;
+    }
+    if (next != badges_selected) {
+        badges_selected = next;
         badges_load_selected(); /* a missing picture is just left out */
         ui_menu_tick();
     }
@@ -3814,6 +3836,10 @@ static void render_badges(uint16_t *fb) {
     static const int card_x[3] = {16, 152, 288}, card_y[3] = {74, 194, 314};
     char text[64];
     if (!badge_art.bg.px) return;
+    if (pulse_on()) {
+        render_pulse_badges(fb);
+        return;
+    }
     badges_blit(fb, &badge_art.bg, 0, 0, BADGES_W, BADGES_H, 0, 0);
 
     /* header: back chevron, title, total, battery */
@@ -3913,6 +3939,7 @@ static int vanta_check_art(void) {
 }
 
 static void vanta_home_free(void) {
+    pulse_home_free();
     for (int i = 0; i < VANTA_SCREENS; i++) badge_img_free(&vanta_art.screen[i]);
     badge_img_free(&vanta_art.all);
     badge_img_free(&vanta_art.empty);
@@ -3924,6 +3951,7 @@ static void vanta_home_free(void) {
  * the standard home, so Settings can still be reached. */
 static void vanta_activate(void) {
     if (render_theme_current()->home_layout != RENDER_HOME_VANTA) {
+        pulse_release();
         vanta_home_free();
         library_close();
         media_close();
@@ -3959,20 +3987,24 @@ static void vanta_focus_save(void) {
     fclose(f);
 }
 
-/* Up to VH_RECENTS games, newest first; programs and e-books are left out. */
-static int vanta_recents(const RecentGame *out[VH_RECENTS]) {
+/* Up to max games, newest first; programs and e-books are left out. */
+static int vanta_recents_n(const RecentGame **out, int max) {
     static const char *const app_cores[] = {
         EBOOK_BIN, IMAGE_BIN, VIDEO_BIN, ROCKBOX_BIN, FROGGYREADER_CORE, NULL
     };
     const RecentGame *list = recent_games_get_list();
     int count = recent_games_get_count(), n = 0;
-    for (int i = 0; i < count && n < VH_RECENTS; i++) {
+    for (int i = 0; i < count && n < max; i++) {
         const char *folder = get_console_folder(list[i].full_path);
         if (vanta_is_game(list[i].core_name, list[i].full_path,
                           folder && is_app_folder_name(folder), app_cores))
             out[n++] = &list[i];
     }
     return n;
+}
+
+static int vanta_recents(const RecentGame *out[VH_RECENTS]) {
+    return vanta_recents_n(out, VH_RECENTS);
 }
 
 static int vanta_img(BadgeImg *img, const char *name, int w, int h, int alpha) {
@@ -4146,7 +4178,8 @@ static void vanta_toast(uint16_t *fb, const char *text) {
 }
 
 static void render_vanta_home(uint16_t *fb) {
-    render_vanta_home_parts(fb);
+    if (pulse_on()) render_pulse_home(fb);
+    else render_vanta_home_parts(fb);
     if (vanta_confirm_off) vanta_confirm_draw(fb);
 }
 
@@ -4195,6 +4228,47 @@ static void render_vanta_home_parts(uint16_t *fb) {
     badges_text(fb, game ? "Play" : "Open list", 336, 141, 13, 200, 0, BADGES_MUTED);
 }
 
+static void vanta_open_settings(void) {
+    switch_home_open = 0;
+    switch_main_tab(MAIN_TAB_SETTINGS);
+}
+
+static void vanta_power_open(void) {
+    if (access(SHUTDOWN_BIN, X_OK) != 0)
+        ui_toast_show("Shutdown is not available");
+    else {
+        vanta_confirm_off = true;
+        vanta_power_row = 1; /* Switch off */
+    }
+}
+
+/* A on a Home card (VH_CARD_*); PULSE's top bar uses it too. */
+static void vanta_open_card(int card) {
+    if (card == VH_CARD_MYTHOS) {
+        ui_toast_show("MYTHOS is coming soon");
+    } else if (card == VH_CARD_LIBRARY && library_available()) {
+        library_enter();
+    } else if (card == VH_CARD_LIBRARY) { /* art missing: the list */
+        ui_transition_start(1);
+        switch_home_open = 0;
+        scan_directory(ROMS_PATH);
+        selected_index = 0;
+        scroll_offset = 0;
+    } else if (card == VH_CARD_MEDIA) {
+        if (media_available()) media_enter();
+        else ui_toast_show("VANTA media pictures missing");
+    } else {
+        int apps_selected = apps_tab_selected;
+        ui_transition_start(1);
+        enter_badges_view(); /* stays on the Home if its art is missing */
+        if (viewing_badges) {
+            badges_from_home = true;
+            switch_home_open = 0;
+            apps_tab_selected = apps_selected;
+        }
+    }
+}
+
 static void handle_vanta_home(void) {
     if (vanta_confirm_off) { /* the Power menu takes every button */
         if (input_was_pressed(FROG_BTN_B)) {
@@ -4212,6 +4286,10 @@ static void handle_vanta_home(void) {
         }
         return;
     }
+    if (pulse_on()) {
+        handle_pulse_home();
+        return;
+    }
     const RecentGame *games[VH_RECENTS];
     int recents = vanta_recents(games);
     vanta_home_clamp(&vanta_focus, recents);
@@ -4226,18 +4304,12 @@ static void handle_vanta_home(void) {
     }
 
     if (input_was_pressed(FROG_BTN_START)) {
-        switch_home_open = 0;
-        switch_main_tab(MAIN_TAB_SETTINGS);
+        vanta_open_settings();
         return;
     }
     if (!input_was_pressed(FROG_BTN_A)) return; /* B does nothing here */
     if (vanta_focus.row == VH_ROW_POWER) {
-        if (access(SHUTDOWN_BIN, X_OK) != 0)
-            ui_toast_show("Shutdown is not available");
-        else {
-            vanta_confirm_off = true;
-            vanta_power_row = 1; /* Switch off */
-        }
+        vanta_power_open();
     } else if (vanta_focus.row == VH_ROW_RECENT) {
         if (vanta_focus.tile < recents) {
             /* the list moves when a game starts, so keep our own copy */
@@ -4259,28 +4331,8 @@ static void handle_vanta_home(void) {
             switch_home_open = 0;
             enter_recents_view();
         }
-    } else if (vanta_focus.card == VH_CARD_MYTHOS) {
-        ui_toast_show("MYTHOS is coming soon");
-    } else if (vanta_focus.card == VH_CARD_LIBRARY && library_available()) {
-        library_enter();
-    } else if (vanta_focus.card == VH_CARD_LIBRARY) { /* art missing: the list */
-        ui_transition_start(1);
-        switch_home_open = 0;
-        scan_directory(ROMS_PATH);
-        selected_index = 0;
-        scroll_offset = 0;
-    } else if (vanta_focus.card == VH_CARD_MEDIA) {
-        if (media_available()) media_enter();
-        else ui_toast_show("VANTA media pictures missing");
     } else {
-        int apps_selected = apps_tab_selected;
-        ui_transition_start(1);
-        enter_badges_view(); /* stays on the Home if its art is missing */
-        if (viewing_badges) {
-            badges_from_home = true;
-            switch_home_open = 0;
-            apps_tab_selected = apps_selected;
-        }
+        vanta_open_card(vanta_focus.card);
     }
 }
 
@@ -4338,6 +4390,7 @@ static struct {
 } lib_place;
 
 static void library_free_art(void) {
+    pulse_free_grid();
     badge_img_free(&lib.bg);
     for (int i = 0; i < VL_LIST_ROWS; i++) badge_img_free(&lib.row[i]);
     badge_img_free(&lib.ring);
@@ -4502,6 +4555,8 @@ static void library_tick(void) {
     if (lib.scan_pending) {
         library_load();
         lib.revision++;
+    } else if (pulse_take_pending(lib.moved_ms)) {
+        lib.revision++; /* redraw: the backdrop can follow the focus now */
     } else if (lib.art_pending) {
         lib.revision++; /* redraw: one more cover is decoded */
     }
@@ -4750,7 +4805,7 @@ static void handle_library_input(void) {
     if (input_was_pressed(FROG_BTN_SELECT)) library_select_down = true;
     bool select = library_select_down && !input_is_pressed(FROG_BTN_SELECT);
     if (select) library_select_down = false;
-    if (select && lib.in_grid) {
+    if (select && lib.in_grid && !lib.scan_pending) {
         LibItem game;
         if (library_item(lib.item, &game) && !game.is_dir) library_pick_core(&game);
         return;
@@ -4759,8 +4814,16 @@ static void handle_library_input(void) {
     lib.revision++;
     if (key >= 0) lib.moved_ms = monotonic_ms();
     /* anything but another step in the console list needs the folder read */
-    if (lib.scan_pending && (a || b || y || l || r || key == VH_RIGHT))
+    int pulse = pulse_on(), was_pending = lib.scan_pending;
+    if (lib.scan_pending && (a || b || y || l || r || key == VH_RIGHT ||
+                             (pulse && key == VH_LEFT)))
         library_load();
+    if (pulse && was_pending && (a || y)) { /* show the new games first */
+        library_remember();
+        return;
+    }
+    if (pulse && !lib.scan_pending && library_count() > 0)
+        lib.in_grid = 1; /* PULSE has no separate console list to be in */
 
     LibItem item;
     if (l || r) {
@@ -4782,7 +4845,7 @@ static void handle_library_input(void) {
             library_load();
             library_find(child);
             lib.in_grid = library_count() > 0;
-        } else if (lib.in_grid) {
+        } else if (lib.in_grid && !pulse) {
             lib.in_grid = 0;
         } else {
             library_leave();
@@ -4798,6 +4861,21 @@ static void handle_library_input(void) {
                 library_open_folder(item.path);
             } else {
                 library_launch(&item);
+            }
+        }
+    } else if (pulse) { /* up and down: console; left and right: game */
+        if ((key == VH_UP || key == VH_DOWN) && lib.tab == VL_ALL) {
+            int next = vanta_list_move(lib.console, lib.console_count, key);
+            if (next != lib.console) {
+                library_set_console(next);
+                ui_menu_tick();
+            }
+        } else if (key == VH_LEFT || key == VH_RIGHT) {
+            int next = lib.item + (key == VH_RIGHT ? 1 : -1);
+            if (next >= 0 && next < library_count()) {
+                lib.item = next;
+                lib.in_grid = 1;
+                ui_menu_tick();
             }
         }
     } else if (!lib.in_grid) {
@@ -4948,6 +5026,10 @@ static void library_panel(uint16_t *fb, const LibItem *item,
 
 static void render_library(uint16_t *fb) {
     char name[64];
+    if (pulse_on()) {
+        render_pulse_library(fb);
+        return;
+    }
     if (lib.bg_tab != lib.tab) { /* only the current tab's picture is kept */
         badge_img_free(&lib.bg);
         lib.bg_tab = lib.tab;
@@ -5036,6 +5118,8 @@ static void render_library(uint16_t *fb) {
         library_panel(fb, &item, panel);
     }
 }
+
+#include "pulse_screens.inc"
 
 /* ---- VANTA Media Hub ----------------------------------------------------
  * Opened from the Home: Music, Video, Gallery and Books, each the files of its
@@ -5552,6 +5636,7 @@ static void kid_free_art(void) {
 static void vanta_look_set(int look) {
     if (look == vanta_look_sel) return;
     vanta_look_sel = look;
+    pulse_release();
     vanta_home_free();
     library_free_art();
     media_free_art();
@@ -10880,7 +10965,8 @@ void retro_run(void) {
             sig = sig*33u + (unsigned)(vanta_confirm_off * (1 + vanta_power_row));
             if (switch_home_view() && switch_home_vanta()) /* battery: twice a minute */
                 sig = sig*33u + (unsigned)(vanta_focus.row * 64 + vanta_focus.card * 16 +
-                          vanta_focus.tile) + (unsigned)(time(NULL) / 30) * 128u;
+                          vanta_focus.tile) + (unsigned)(time(NULL) / 30) * 128u +
+                      (pulse_on() ? pulse_sig() : 0u);
             sig = sig*33u + (unsigned)(viewing_recents*16 + viewing_favourites*8 + viewing_apps*4 + apps_browsing*2 + viewing_activity + viewing_search*32);
             sig = sig*33u + (unsigned)(theme_installer_active | (theme_install_result_active << 1));
             if (theme_install_result_active) {

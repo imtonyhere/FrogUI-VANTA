@@ -1,4 +1,4 @@
-/* VANTA looks: the seven themes and their live-drawn colours. Pure logic with
+/* VANTA looks: the eight themes and their live-drawn colours. Pure logic with
  * no FrogUI globals, so it can be unit-tested off the device. */
 #ifndef VANTA_LOOK_H
 #define VANTA_LOOK_H
@@ -6,8 +6,8 @@
 #include <stdint.h>
 
 /* A look is one colour of one theme. Look 0 is midnight (Glass), the fallback. */
-#define VANTA_THEMES 7
-#define VANTA_LOOKS 28
+#define VANTA_THEMES 8
+#define VANTA_LOOKS 29
 
 /* All 0xRRGGBB. The first six come from look.json; the rest follow from them. */
 typedef struct {

@@ -5,7 +5,8 @@
 #include <string.h>
 
 static const char *const themes[VANTA_THEMES] = {
-    "Glass", "Candy", "Cyber", "Witchcore", "Line Field", "Zen Garden", "VHS"
+    "Glass", "Candy", "Cyber", "Witchcore", "Line Field", "Zen Garden", "VHS",
+    "Pulse"
 };
 
 /* Grouped by theme, each theme's default colour first. */
@@ -24,7 +25,8 @@ static const struct { const char *key, *name; int theme; } looks[VANTA_LOOKS] = 
     {"zen", "Morning Sand", 5}, {"zen_autumn", "Autumn", 5},
     {"zen_moon", "Moon Garden", 5}, {"zen_snow", "First Snow", 5},
     {"vhs", "Coast Sunset", 6}, {"vhs_city", "Neon City", 6},
-    {"vhs_day", "Summer Tape", 6}, {"vhs_drive", "Midnight Drive", 6}
+    {"vhs_day", "Summer Tape", 6}, {"vhs_drive", "Midnight Drive", 6},
+    {"pulse", "Cover colours", 7}
 };
 
 static int valid(int look) {

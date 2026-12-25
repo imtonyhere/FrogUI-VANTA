@@ -51,6 +51,9 @@ typedef struct {
 static uint8_t primary_font_bytes[FONT_BUFFER_MAX_SIZE];
 static uint8_t fallback_font_bytes[FONT_BUFFER_MAX_SIZE];
 static uint8_t latin_font_bytes[FONT_BUFFER_MAX_SIZE];
+/* PULSE's own faces: small files, used only while a PULSE screen draws */
+#define THEME_FONT_MAX_SIZE (512 * 1024)
+static uint8_t theme_font_bytes[2][THEME_FONT_MAX_SIZE];
 
 static uint8_t glyph_bitmap_arena[GLYPH_PIXEL_POOL_SIZE];
 static size_t arena_offset = 0;
@@ -59,6 +62,10 @@ static FT_Library ft_library = NULL;
 static FontFace primary_font = {.buffer = primary_font_bytes};
 static FontFace fallback_font = {.buffer = fallback_font_bytes};
 static FontFace latin_font = {.buffer = latin_font_bytes};
+static FontFace theme_font[2] = {{.buffer = theme_font_bytes[0]},
+                                 {.buffer = theme_font_bytes[1]}};
+static int theme_font_on = -1;  /* index in theme_font, -1: off */
+static int theme_font_tried[2]; /* 1 tried, 2 loaded */
 
 static hb_buffer_t *hb_buf = NULL;
 static int language_force_font_id = 0;
@@ -222,6 +229,8 @@ static void ensure_render_size(void) {
   update_face_pixel_sizes(&primary_font, pixel_size);
   update_face_pixel_sizes(&fallback_font, pixel_size);
   update_face_pixel_sizes(&latin_font, pixel_size);
+  update_face_pixel_sizes(&theme_font[0], pixel_size);
+  update_face_pixel_sizes(&theme_font[1], pixel_size);
   active_face_size = pixel_size;
 }
 
@@ -267,7 +276,8 @@ static void unload_font_face(FontFace *face) {
   clear_glyph_cache();
 }
 
-static int load_font_face(FontFace *face, const char *paths[], int path_count) {
+static int load_font_face_max(FontFace *face, const char *paths[], int path_count,
+                              long max_size) {
   FILE *fp = NULL;
   for (int i = 0; i < path_count; i++) {
     if (!paths[i])
@@ -283,7 +293,7 @@ static int load_font_face(FontFace *face, const char *paths[], int path_count) {
   long size = ftell(fp);
   fseek(fp, 0, SEEK_SET);
 
-  if (size <= 0 || size > FONT_BUFFER_MAX_SIZE) {
+  if (size <= 0 || size > max_size) {
     fclose(fp);
     return 0;
   }
@@ -313,6 +323,10 @@ static int load_font_face(FontFace *face, const char *paths[], int path_count) {
 
   face->loaded = 1;
   return 1;
+}
+
+static int load_font_face(FontFace *face, const char *paths[], int path_count) {
+  return load_font_face_max(face, paths, path_count, FONT_BUFFER_MAX_SIZE);
 }
 
 static int load_font_file(const char *font_filename) {
@@ -391,6 +405,12 @@ void font_init(void) {
 }
 
 static inline FontFace *get_face_for_codepoint(uint32_t cp, int *out_font_id) {
+  if (theme_font_on >= 0 && theme_font[theme_font_on].loaded &&
+      FT_Get_Char_Index(theme_font[theme_font_on].ft_face, cp) != 0) {
+    if (out_font_id)
+      *out_font_id = 3 + theme_font_on;
+    return &theme_font[theme_font_on];
+  }
   if (language_force_font_id == 0 && primary_font.loaded) {
     if (FT_Get_Char_Index(primary_font.ft_face, cp) != 0) {
       if (out_font_id)
@@ -626,7 +646,9 @@ void font_cap_metrics(int *baseline_out, int *cap_height_out) {
   int baseline = 0, cap = 0;
 
   FontFace *active_face = &primary_font;
-  if (language_force_font_id == 1 && fallback_font.loaded) {
+  if (theme_font_on >= 0 && theme_font[theme_font_on].loaded) {
+    active_face = &theme_font[theme_font_on];
+  } else if (language_force_font_id == 1 && fallback_font.loaded) {
     active_face = &fallback_font;
   } else if (language_force_font_id == 2 && latin_font.loaded) {
     active_face = &latin_font;
@@ -712,4 +734,21 @@ void font_sync_language_fallback(void) {
   }
 
   clear_glyph_cache();
+}
+
+void font_theme_face(int which, const char *path) {
+  theme_font_on = -1;
+  if (which < 0 || which > 1 || !path || !path[0] || !ft_library)
+    return;
+  if (!theme_font_tried[which]) {
+    const char *paths[] = {path};
+    theme_font_tried[which] = 1;
+    if (load_font_face_max(&theme_font[which], paths, 1, THEME_FONT_MAX_SIZE)) {
+      theme_font_tried[which] = 2;
+      if (active_face_size)
+        update_face_pixel_sizes(&theme_font[which], active_face_size);
+    }
+  }
+  if (theme_font_tried[which] == 2)
+    theme_font_on = which;
 }
