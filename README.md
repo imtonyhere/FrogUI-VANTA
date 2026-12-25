@@ -1,3 +1,82 @@
+# FrogUI · VANTA and PULSE for the R36SX
+
+A fork of [FrogUI / TreeFrogUI](https://github.com/tzubertowski/FrogUI) that adds a friendlier,
+controller-only interface for R36SX-style handhelds (640×480). It aims to be easy for younger players:
+big covers, few buttons, clear hints, and a Parent Zone behind a code.
+
+<p align="center">
+  <img src="docs/screenshots/pulse-home.png" width="49%" alt="PULSE Home: a ribbon of recently played games">
+  <img src="docs/screenshots/pulse-library.png" width="49%" alt="PULSE Game Library: console wheel and cover grid">
+</p>
+
+## What this fork adds
+
+**VANTA**: a home layout with seven themes and 28 colour looks:
+- **Home:** cards for the Game Library, Media and Badges, plus a row of recently played games and a power menu (Restart / Switch off).
+- **Game Library:** consoles on the left, a cover grid and a detail panel with play time. It has Favourites, Recent and Search lists.
+- **Media Hub:** music, video, pictures and books, each opened in the program FrogUI already uses.
+- **Badges:** 15 badges with 10 levels each, counted from what the console really logs (play sessions, consoles tried, screenshots, media opened).
+- **Settings and Parent Zone:** simple settings for players. Every FrogUI setting sits behind a parent code, with a reset for achievements.
+- **Boot animation:** drawn by the menu itself, with no video.
+
+**PULSE**: the eighth theme, cover-first:
+- **Background and colour:** the selected game's cover becomes a blurred backdrop and sets the accent colour of the whole screen.
+- **Home:** a ribbon of the last eight games and an "All games" card. Press Up for the top bar (Play · Media · Badges · Settings · Power).
+- **Game Library:** Up/Down change console, Left/Right change game, and L1/R1 switch lists.
+- **Badges:** a honeycomb of the 15 badges with level pips.
+- **Font:** the text uses [Barlow Semi Condensed](https://github.com/jpt/barlow) (SIL Open Font License). If the font files are missing, the normal UI font is used.
+
+<p align="center">
+  <img src="docs/screenshots/pulse-top-bar.png" width="49%" alt="PULSE top bar with Media focused">
+</p>
+
+## Layout of the code
+
+| File | What it holds |
+| --- | --- |
+| `vanta_home.c`, `vanta_library.c`, `vanta_badges.c`, `vanta_media.c`, `vanta_parent.c`, `vanta_look.c` | Pure logic for each VANTA screen (focus, lists, badge maths, looks). No FrogUI globals, so they are unit-tested off the device. |
+| `pulse_draw.c` | Pure PULSE parts: accent colour from a cover, the blurred backdrop, ribbon and honeycomb layout, focus movement. |
+| `pulse_screens.inc` | PULSE drawing and input for Home, Game Library and Badges. It is included by `frogui_libretro.c`. |
+| `font.c` | `font_theme_face()`, which lets a theme draw its own Latin text face. |
+| `tests/test_vanta_*.c`, `tests/test_pulse.c` | Unit tests. |
+
+## Building
+
+The build uses the same toolchain as upstream (MIPS, `mips-mti-linux-gnu-`). See `build_libretro.sh`. It writes
+`frogui_libretro.so`, which goes in `cubegm/cores/` on the card.
+
+To run the unit tests under qemu, for example:
+
+```sh
+mips-mti-linux-gnu-gcc -EL -static -I. -o /tmp/t_pulse tests/test_pulse.c pulse_draw.c -lm
+qemu-mipsel /tmp/t_pulse
+```
+
+## Theme pictures are not included
+
+VANTA's screens use pre-rendered pictures (`/mnt/sdcard/frogui/res/vanta/themes/<look>/`). Some of them contain third-party
+icon art that may not be shared, so they are **not** in this repository. Without them, the menu falls back to FrogUI's
+standard home, so nothing breaks. PULSE draws its Home, Library and Badges screens live, but it still uses a look folder for
+Media and Settings.
+
+## Status
+
+- **VANTA:** in use on an R36SX (board v2.6).
+- **PULSE:** passes the unit tests and screen checks in a qemu harness, but has not yet been tried on hardware.
+- **Games:** none come with it. Use only games you are allowed to use: plenty of free homebrew exists for these consoles.
+
+## Licence and credits
+
+FrogUI is © 2024–2025 FrogUI Contributors, licensed under
+[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) (see `LICENSE`). The changes in this fork are shared
+under the same licence: free to use and adapt, not for commercial use, with credit, and adaptations under the same terms.
+
+Barlow © 2017 The Barlow Project Authors, SIL Open Font License 1.1.
+
+---
+
+*The original FrogUI README follows.*
+
 ![FrogUI Logo](res/logo.jpg)
 
 # FrogUI - Minimalistic Launcher for SF2000/GB300 consoles
