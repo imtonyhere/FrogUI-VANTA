@@ -30,6 +30,16 @@ big covers, few buttons, clear hints, and a Parent Zone behind a code.
   <img src="docs/screenshots/pulse-top-bar.png" width="49%" alt="PULSE top bar with Media focused">
 </p>
 
+## Adding games: R36SX Game Adder
+
+[**R36SX Game Adder**](https://github.com/imtonyhere/r36sx-game-adder) is a companion tool for Windows that works offline. It:
+- puts games in the right `roms` folder on the card
+- makes covers that match these screens
+- translates TIC-80 Fennel carts to Lua, because the TIC-80 here runs Lua only
+- reads back every copy to check it
+
+It is public domain (The Unlicense).
+
 ## Layout of the code
 
 | File | What it holds |
